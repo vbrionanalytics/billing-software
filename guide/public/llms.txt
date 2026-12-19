@@ -1,0 +1,30 @@
+# vbrion Billing Guide
+
+> User guide for vbrion Billing: free, open-source (MIT) GST billing, invoicing and accounting software for Indian small businesses. Made by vbrion analytics (https://vbrion.com).
+
+vbrion Billing makes GST invoices, quotations and proforma invoices, credit and debit notes, delivery challans and e-way bill JSON files. It prints A4, A5 and 80/58 mm thermal rolls, exports the GSTR-1 JSON file for the GST portal (it does not file returns for you), and keeps stock, party ledgers, a day book and cash and bank. It has a built-in MCP server so AI assistants can read and work with your books.
+
+## Start here
+
+- [Quick start: create your first GST invoice](https://guide.vbrion.com/getting-started/)
+- [Company setup](https://guide.vbrion.com/getting-started/company-setup)
+- [Invoices](https://guide.vbrion.com/sales/invoices)
+- [Send and share an invoice, UPI QR, e-way bill JSON](https://guide.vbrion.com/sales/sending)
+- [GSTR-1 JSON file](https://guide.vbrion.com/reports/gstr1)
+- [Credit and debit notes](https://guide.vbrion.com/sales/credit-notes)
+- [Products and stock](https://guide.vbrion.com/catalogue/products)
+- [Customers and suppliers (ledgers)](https://guide.vbrion.com/ledgers/)
+
+## Compare and run it yourself
+
+- [Free GST billing software compared](https://guide.vbrion.com/help/free-billing-software-comparison)
+- [Move from Tally to vbrion Billing](https://guide.vbrion.com/help/tally-alternative)
+- [Run your own copy (self-hosting)](https://guide.vbrion.com/integrations/self-hosting)
+- [Connect an AI assistant (MCP)](https://guide.vbrion.com/integrations/ai-assistants)
+- [Troubleshooting](https://guide.vbrion.com/help/faq)
+
+## Links
+
+- Website: https://vbrion.com
+- Contact: info@vbrion.com
+- Source code: https://github.com/vbrionanalytics/billing-software

@@ -1,0 +1,39 @@
+{#
+  ledger_statement.html — Summary email sent when sharing a ledger / account statement.
+  Extends base.html.
+
+  Amount strings include the currency symbol and currency-specific grouping (Indian for INR).
+
+  Variables (in addition to base.html variables):
+    ledger_name     (str)         — Party / ledger name
+    date_from       (str)         — Statement period start date, e.g. "01 Jan 2026"
+    date_to         (str)         — Statement period end date, e.g. "31 Mar 2026"
+    total_invoices  (str)         — Sum of all invoices in the period, e.g. "₹1,50,000.00"
+    total_payments  (str)         — Sum of all payments in the period, e.g. "₹1,42,500.00"
+    balance_label   (str)         - "Closing balance"
+    balance         (str)         - Closing balance with its side, e.g. "₹7,500.00 Dr"
+    message         (str|None)    — Optional custom message from the sender
+#}
+{% extends "base.html" %}
+{% import "_macros.html" as ui %}
+
+{% block title %}Account Statement — {{ ledger_name }}{% endblock %}
+
+{% block content %}
+{{ ui.letter(ledger_name, message,
+             "Here is your account statement for " ~ date_from ~ " to " ~ date_to ~ ". A detailed PDF is attached for your records.") }}
+
+{% call ui.recap("Statement from " ~ (company_name or "us"), "Account statement", date_from ~ " – " ~ date_to) %}
+    {{ ui.amount(balance_label, balance) }}
+    {{ ui.rows([
+        ("Invoiced", total_invoices, None),
+        ("Received", total_payments, None),
+        ("Account", ledger_name, None),
+        ("Period", date_from ~ " – " ~ date_to, None),
+    ]) }}
+    <p style="margin: 2px 0 0 0; font-size: 12.5px; color: #94a3b8;">Dr = amount due to {{ company_name or "us" }}. Cr = amount due to {{ ledger_name }}.</p>
+    <p style="margin: 2px 0 0 0; font-size: 12.5px; color: #94a3b8;">The detailed PDF statement is attached to this email.</p>
+{% endcall %}
+
+{{ ui.closing("If you have any questions about this statement, just reply to this email and we will be happy to help.") }}
+{% endblock %}

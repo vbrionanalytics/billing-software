@@ -1,0 +1,135 @@
+from datetime import datetime
+
+from pydantic import BaseModel, Field, field_validator
+
+from src.core.document_limits import LARGE_MONEY_STORAGE_CUTOFF
+from src.services.upi import is_valid_vpa, normalize_vpa
+
+
+ACCOUNT_TYPES = ("bank", "cash")
+
+
+class CompanyAccountBase(BaseModel):
+    account_type: str = "bank"
+    display_name: str
+    bank_name: str | None = None
+    branch_name: str | None = None
+    account_name: str | None = None
+    account_number: str | None = None
+    ifsc_code: str | None = None
+    upi_vpa: str | None = None
+    display_on_invoice: bool = True
+    # Unconstrained here so CompanyAccountOut (which inherits this class to
+    # serialize rows already in the database) is never stricter than what is
+    # actually stored. CompanyAccountCreate below re-declares this field with
+    # the input-side bounds.
+    opening_balance: float = 0
+    is_active: bool = True
+
+    @field_validator("account_type")
+    @classmethod
+    def validate_account_type(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ACCOUNT_TYPES:
+            raise ValueError("account_type must be 'bank' or 'cash'")
+        return normalized
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("display_name is required")
+        return normalized
+
+    @field_validator("upi_vpa")
+    @classmethod
+    def validate_upi_vpa(cls, value: str | None) -> str | None:
+        # Blank passes through as "" rather than collapsing to None. The update
+        # route guards every field with `is not None`, so a client clears a value by
+        # sending "" -- turning that into None here would silently make clearing a
+        # no-op, which is how the neighbouring string fields already behave.
+        if value is None:
+            return None
+        # normalize_vpa trims but deliberately does not lowercase: UPI delegates
+        # resolution of the local part to each PSP's own mapper and no specification
+        # says whether that lookup is case sensitive, so the only safe thing to store
+        # is exactly what the user typed.
+        normalized = normalize_vpa(value)
+        if normalized is None:
+            return ""
+        if not is_valid_vpa(normalized):
+            raise ValueError("Enter a valid UPI ID, for example name@bank")
+        return normalized
+
+class CompanyAccountCreate(CompanyAccountBase):
+    # NUMERIC(12, 2) in the database. The cutoff sits just below the column's
+    # storage limit so a value that rounds up to it at two decimal places is
+    # still rejected before it reaches Postgres.
+    opening_balance: float = Field(default=0, ge=0, lt=LARGE_MONEY_STORAGE_CUTOFF, allow_inf_nan=False)
+
+
+class CompanyAccountUpdate(BaseModel):
+    account_type: str | None = None
+    display_name: str | None = None
+    bank_name: str | None = None
+    branch_name: str | None = None
+    account_name: str | None = None
+    account_number: str | None = None
+    ifsc_code: str | None = None
+    upi_vpa: str | None = None
+    display_on_invoice: bool | None = None
+    opening_balance: float | None = Field(
+        default=None, ge=0, lt=LARGE_MONEY_STORAGE_CUTOFF, allow_inf_nan=False,
+    )
+    is_active: bool | None = None
+
+    @field_validator("account_type")
+    @classmethod
+    def validate_account_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if normalized not in ACCOUNT_TYPES:
+            raise ValueError("account_type must be 'bank' or 'cash'")
+        return normalized
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("display_name cannot be empty")
+        return normalized
+
+    @field_validator("upi_vpa")
+    @classmethod
+    def validate_upi_vpa(cls, value: str | None) -> str | None:
+        # Blank passes through as "" rather than collapsing to None. The update
+        # route guards every field with `is not None`, so a client clears a value by
+        # sending "" -- turning that into None here would silently make clearing a
+        # no-op, which is how the neighbouring string fields already behave.
+        if value is None:
+            return None
+        # normalize_vpa trims but deliberately does not lowercase: UPI delegates
+        # resolution of the local part to each PSP's own mapper and no specification
+        # says whether that lookup is case sensitive, so the only safe thing to store
+        # is exactly what the user typed.
+        normalized = normalize_vpa(value)
+        if normalized is None:
+            return ""
+        if not is_valid_vpa(normalized):
+            raise ValueError("Enter a valid UPI ID, for example name@bank")
+        return normalized
+
+
+class CompanyAccountOut(CompanyAccountBase):
+    id: int
+    created_by: int | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True

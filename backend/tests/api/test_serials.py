@@ -1,0 +1,1594 @@
+"""
+API tests for serial / IMEI tracking.
+
+Covers the two new routes (``GET /api/serials/scan`` and ``GET /api/serials/``)
+plus the serial behaviour of the invoice core: registering units on a purchase,
+consuming them on a sale, and the core invariant
+``inventory.quantity == count(serials WHERE status='in_stock')`` holding across
+create → edit → cancel → restore.
+"""
+from decimal import Decimal
+
+import pytest
+
+from src.models.inventory import Inventory
+from src.models.product import Product
+from src.services.gst_tax_service import india_today
+from src.models.product_serial import (
+    STATUS_IN_STOCK,
+    STATUS_SOLD,
+    STATUS_VOID,
+    ProductSerial,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _create_ledger(client, name: str, gst: str = "27ABCDE1234F1Z0"):
+    response = client.post(
+        "/api/ledgers/",
+        json={
+            "name": name,
+            "address": "Mumbai",
+            "gst": gst,
+            "phone_number": "9999999999",
+            "email": f"{name.lower().replace(' ', '')}@example.com",
+            "website": "",
+            "bank_name": "",
+            "branch_name": "",
+            "account_name": "",
+            "account_number": "",
+            "ifsc_code": "",
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["id"]
+
+
+def _create_product(
+    client,
+    db_session,
+    *,
+    sku: str = "IPHONE-15-128",
+    name: str = "iPhone 15 128GB",
+    track_serials: bool = True,
+    maintain_inventory: bool = True,
+    initial_quantity: float = 0,
+):
+    """Create a product and, when asked, flip on serial tracking.
+
+    ``track_serials`` is not exposed on ``ProductCreate`` yet, so the flag is
+    set directly on the row — the invoice flows under test read it off the
+    product master either way.
+    """
+    response = client.post(
+        "/api/products/",
+        json={
+            "sku": sku,
+            "name": name,
+            "description": "",
+            "hsn_sac": "8517",
+            "price": 100,
+            "gst_rate": 18,
+            "unit": "Pieces",
+            "allow_decimal": False,
+            "maintain_inventory": maintain_inventory,
+            "initial_quantity": initial_quantity,
+        },
+    )
+    assert response.status_code == 200, response.text
+    product_id = response.json()["id"]
+
+    if track_serials:
+        db_session.query(Product).filter(Product.id == product_id).update(
+            {"track_serials": True}
+        )
+        db_session.commit()
+    return product_id
+
+
+def _invoice_payload(ledger_id, voucher_type, product_id, quantity, serials=None):
+    item = {"product_id": product_id, "quantity": quantity, "unit_price": 100}
+    if serials is not None:
+        item["serial_numbers"] = serials
+    return {
+        "ledger_id": ledger_id,
+        "voucher_type": voucher_type,
+        "tax_inclusive": False,
+        "apply_round_off": False,
+        "items": [item],
+    }
+
+
+def _create_invoice(client, ledger_id, voucher_type, product_id, quantity, serials=None):
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(ledger_id, voucher_type, product_id, quantity, serials),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _update_invoice(client, invoice_id, ledger_id, voucher_type, product_id, quantity, serials=None):
+    response = client.put(
+        f"/api/invoices/{invoice_id}",
+        json=_invoice_payload(ledger_id, voucher_type, product_id, quantity, serials),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _stock_of(client, ledger_id, product_id, serials):
+    """Receive *serials* on a purchase so the product has units to sell."""
+    return _create_invoice(
+        client, ledger_id, "purchase", product_id, len(serials), serials
+    )
+
+
+def assert_serial_invariant(db_session, product_id) -> int:
+    """The core invariant: ``inventory.quantity == count(in_stock serials)``.
+
+    Every rule in this feature exists to hold this line, so it is asserted
+    after each transition rather than only at the end.  Returns the in-stock
+    count so a caller can pin the absolute number too.
+    """
+    db_session.expire_all()
+    inventory = (
+        db_session.query(Inventory).filter(Inventory.product_id == product_id).first()
+    )
+    quantity = Decimal(str(inventory.quantity)) if inventory is not None else Decimal("0")
+    in_stock = (
+        db_session.query(ProductSerial)
+        .filter(
+            ProductSerial.product_id == product_id,
+            ProductSerial.status == STATUS_IN_STOCK,
+        )
+        .count()
+    )
+    assert quantity == Decimal(in_stock), (
+        f"invariant broken for product {product_id}: "
+        f"inventory.quantity={quantity} but {in_stock} serial(s) in stock"
+    )
+    return in_stock
+
+
+def _serial_row(db_session, number) -> ProductSerial:
+    db_session.expire_all()
+    return (
+        db_session.query(ProductSerial)
+        .filter(ProductSerial.serial_number == number)
+        .one()
+    )
+
+
+def _line_serials(invoice, index=0):
+    return invoice["items"][index]["serial_numbers"]
+
+
+# ---------------------------------------------------------------------------
+# Purchase registers units
+# ---------------------------------------------------------------------------
+
+def test_purchase_registers_serials_in_stock(client, db_session):
+    ledger_id = _create_ledger(client, name="Serial Supplier")
+    product_id = _create_product(client, db_session, sku="SER-PUR-1")
+
+    codes = ["356938035643809", "356938035643817", "356938035643825"]
+    invoice = _create_invoice(client, ledger_id, "purchase", product_id, 3, codes)
+
+    db_session.expire_all()
+    rows = (
+        db_session.query(ProductSerial)
+        .filter(ProductSerial.product_id == product_id)
+        .order_by(ProductSerial.id.asc())
+        .all()
+    )
+    assert [row.serial_number for row in rows] == codes
+    assert all(row.status == STATUS_IN_STOCK for row in rows)
+    assert all(row.purchase_invoice_id == invoice["id"] for row in rows)
+    assert assert_serial_invariant(db_session, product_id) == 3
+
+
+def test_purchase_rejects_a_serial_already_registered_in_this_company(client, db_session):
+    ledger_id = _create_ledger(client, name="Dup Supplier")
+    product_id = _create_product(client, db_session, sku="SER-PUR-DUP")
+
+    first = _create_invoice(
+        client, ledger_id, "purchase", product_id, 1, ["356938035643809"]
+    )
+
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(
+            ledger_id, "purchase", product_id, 1, ["356938035643809"]
+        ),
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "already registered to iPhone 15 128GB" in detail
+    assert first["invoice_number"] in detail
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+
+def test_serial_count_must_equal_quantity_in_both_directions(client, db_session):
+    ledger_id = _create_ledger(client, name="Count Supplier")
+    product_id = _create_product(client, db_session, sku="SER-COUNT")
+
+    too_few = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(ledger_id, "purchase", product_id, 3, ["A1", "A2"]),
+    )
+    assert too_few.status_code == 400, too_few.text
+    assert (
+        "needs 3 serial numbers for quantity 3 (2 provided)"
+        in too_few.json()["detail"]
+    )
+
+    too_many = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(
+            ledger_id, "purchase", product_id, 2, ["A1", "A2", "A3"]
+        ),
+    )
+    assert too_many.status_code == 400, too_many.text
+    assert (
+        "needs 2 serial numbers for quantity 2 (3 provided)"
+        in too_many.json()["detail"]
+    )
+
+    # Neither half-write left anything behind.
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+def test_tracked_product_may_appear_on_only_one_line(client, db_session):
+    ledger_id = _create_ledger(client, name="One Line Supplier")
+    product_id = _create_product(client, db_session, sku="SER-ONELINE")
+
+    response = client.post(
+        "/api/invoices/",
+        json={
+            "ledger_id": ledger_id,
+            "voucher_type": "purchase",
+            "tax_inclusive": False,
+            "apply_round_off": False,
+            "items": [
+                {
+                    "product_id": product_id,
+                    "quantity": 1,
+                    "unit_price": 100,
+                    "serial_numbers": ["A1"],
+                },
+                {
+                    "product_id": product_id,
+                    "quantity": 1,
+                    "unit_price": 100,
+                    "serial_numbers": ["A2"],
+                },
+            ],
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "can only appear on one line per invoice" in response.json()["detail"]
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+def test_serials_rejected_on_a_non_tracked_product(client, db_session):
+    ledger_id = _create_ledger(client, name="Accessory Supplier")
+    product_id = _create_product(
+        client,
+        db_session,
+        sku="SER-UNTRACKED",
+        name="USB-C Cable",
+        track_serials=False,
+    )
+
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(ledger_id, "purchase", product_id, 1, ["A1"]),
+    )
+    assert response.status_code == 400, response.text
+    assert "USB-C Cable is not serial-tracked" in response.json()["detail"]
+    db_session.expire_all()
+    assert (
+        db_session.query(ProductSerial)
+        .filter(ProductSerial.product_id == product_id)
+        .count()
+        == 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sale consumes units
+# ---------------------------------------------------------------------------
+
+def test_sale_consumes_serials_and_marks_them_sold(client, db_session):
+    supplier_id = _create_ledger(client, name="Sale Supplier")
+    customer_id = _create_ledger(client, name="Sale Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-SALE")
+
+    _stock_of(client, supplier_id, product_id, ["A1", "A2"])
+    sale = _create_invoice(client, customer_id, "sales", product_id, 1, ["A1"])
+
+    sold = _serial_row(db_session, "A1")
+    assert sold.status == STATUS_SOLD
+    assert sold.sales_invoice_id == sale["id"]
+    assert _serial_row(db_session, "A2").status == STATUS_IN_STOCK
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+
+def test_selling_an_already_sold_serial_names_the_invoice_it_went_out_on(client, db_session):
+    supplier_id = _create_ledger(client, name="Resell Supplier")
+    customer_id = _create_ledger(client, name="Resell Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-RESELL")
+
+    _stock_of(client, supplier_id, product_id, ["356938035643809"])
+    sale = _create_invoice(
+        client, customer_id, "sales", product_id, 1, ["356938035643809"]
+    )
+
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(
+            customer_id, "sales", product_id, 1, ["356938035643809"]
+        ),
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "356938035643809 has already been sold" in detail
+    # The invoice it went out on is the whole point of this message — it is what
+    # the shop reads back to the customer standing at the counter.
+    assert sale["invoice_number"] in detail
+
+
+def test_selling_a_serial_of_a_different_product_is_rejected(client, db_session):
+    supplier_id = _create_ledger(client, name="Mixed Supplier")
+    customer_id = _create_ledger(client, name="Mixed Customer", gst="27ABCDE9999F1ZW")
+    phone_id = _create_product(client, db_session, sku="SER-PHONE")
+    tablet_id = _create_product(
+        client, db_session, sku="SER-TABLET", name="iPad Air"
+    )
+
+    _stock_of(client, supplier_id, tablet_id, ["TAB-1"])
+
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(customer_id, "sales", phone_id, 1, ["TAB-1"]),
+    )
+    assert response.status_code == 400, response.text
+    assert "Serial TAB-1 is already registered to iPad Air" in response.json()["detail"]
+    assert _serial_row(db_session, "TAB-1").status == STATUS_IN_STOCK
+
+
+def test_selling_an_unknown_serial_is_rejected(client, db_session):
+    customer_id = _create_ledger(client, name="Unknown Customer")
+    product_id = _create_product(client, db_session, sku="SER-UNKNOWN")
+
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(customer_id, "sales", product_id, 1, ["NOPE-1"]),
+    )
+    assert response.status_code == 400, response.text
+    assert "Serial NOPE-1 is not in stock" in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# The core invariant across a full lifecycle
+# ---------------------------------------------------------------------------
+
+def test_invariant_holds_across_a_sales_invoice_lifecycle(client, db_session):
+    supplier_id = _create_ledger(client, name="Life Supplier")
+    customer_id = _create_ledger(client, name="Life Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-LIFE-SAL")
+
+    _stock_of(client, supplier_id, product_id, ["A1", "A2", "A3"])
+    assert assert_serial_invariant(db_session, product_id) == 3
+
+    # create
+    sale = _create_invoice(client, customer_id, "sales", product_id, 2, ["A1", "A2"])
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+    # edit — add a serial
+    edited = _update_invoice(
+        client, sale["id"], customer_id, "sales", product_id, 3, ["A1", "A2", "A3"]
+    )
+    assert sorted(_line_serials(edited)) == ["A1", "A2", "A3"]
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+    # edit — remove a serial
+    edited = _update_invoice(
+        client, sale["id"], customer_id, "sales", product_id, 2, ["A1", "A2"]
+    )
+    assert sorted(_line_serials(edited)) == ["A1", "A2"]
+    assert _serial_row(db_session, "A3").status == STATUS_IN_STOCK
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+    # cancel — the units come back
+    cancel = client.delete(f"/api/invoices/{sale['id']}")
+    assert cancel.status_code == 200, cancel.text
+    assert assert_serial_invariant(db_session, product_id) == 3
+
+    # restore — they go back out
+    restore = client.post(f"/api/invoices/{sale['id']}/restore")
+    assert restore.status_code == 200, restore.text
+    assert assert_serial_invariant(db_session, product_id) == 1
+    assert _serial_row(db_session, "A1").status == STATUS_SOLD
+    assert _serial_row(db_session, "A2").status == STATUS_SOLD
+
+
+def test_invariant_holds_across_a_purchase_invoice_lifecycle(client, db_session):
+    supplier_id = _create_ledger(client, name="Life Purchase Supplier")
+    product_id = _create_product(client, db_session, sku="SER-LIFE-PUR")
+
+    # create
+    purchase = _create_invoice(
+        client, supplier_id, "purchase", product_id, 2, ["B1", "B2"]
+    )
+    assert assert_serial_invariant(db_session, product_id) == 2
+
+    # edit — add a serial
+    edited = _update_invoice(
+        client, purchase["id"], supplier_id, "purchase", product_id, 3,
+        ["B1", "B2", "B3"],
+    )
+    assert sorted(_line_serials(edited)) == ["B1", "B2", "B3"]
+    assert assert_serial_invariant(db_session, product_id) == 3
+
+    # edit — remove a serial
+    edited = _update_invoice(
+        client, purchase["id"], supplier_id, "purchase", product_id, 2, ["B1", "B3"]
+    )
+    assert sorted(_line_serials(edited)) == ["B1", "B3"]
+    db_session.expire_all()
+    assert (
+        db_session.query(ProductSerial)
+        .filter(ProductSerial.serial_number == "B2")
+        .count()
+        == 0
+    )
+    assert assert_serial_invariant(db_session, product_id) == 2
+
+    # cancel — the units are voided
+    cancel = client.delete(f"/api/invoices/{purchase['id']}")
+    assert cancel.status_code == 200, cancel.text
+    assert _serial_row(db_session, "B1").status == STATUS_VOID
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+    # restore — they come back in stock
+    restore = client.post(f"/api/invoices/{purchase['id']}/restore")
+    assert restore.status_code == 200, restore.text
+    assert assert_serial_invariant(db_session, product_id) == 2
+
+
+# ---------------------------------------------------------------------------
+# Cancelling a purchase
+# ---------------------------------------------------------------------------
+
+def test_cancelling_a_purchase_whose_serial_is_sold_is_refused(client, db_session):
+    supplier_id = _create_ledger(client, name="Refuse Supplier")
+    customer_id = _create_ledger(client, name="Refuse Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-REFUSE")
+
+    purchase = _create_invoice(
+        client, supplier_id, "purchase", product_id, 2,
+        ["356938035643809", "356938035643817"],
+    )
+    sale = _create_invoice(
+        client, customer_id, "sales", product_id, 1, ["356938035643817"]
+    )
+
+    response = client.delete(f"/api/invoices/{purchase['id']}")
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "356938035643817" in detail
+    assert sale["invoice_number"] in detail
+    assert "Cancel that sale first" in detail
+
+    # The refusal is all-or-nothing: the purchase is still active and nothing
+    # was voided.
+    still = client.get(f"/api/invoices/{purchase['id']}")
+    assert still.json()["status"] == "active"
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+
+def test_cancelling_a_purchase_voids_its_units_and_frees_the_number(client, db_session):
+    """The unique index skips voided rows, so a wrongly-entered IMEI can be
+    received again once the purchase carrying it is cancelled.  Worth pinning
+    explicitly — a partial unique index behaves differently per dialect."""
+    supplier_id = _create_ledger(client, name="Void Supplier")
+    product_id = _create_product(client, db_session, sku="SER-VOID")
+
+    purchase = _create_invoice(
+        client, supplier_id, "purchase", product_id, 1, ["356938035643809"]
+    )
+    cancel = client.delete(f"/api/invoices/{purchase['id']}")
+    assert cancel.status_code == 200, cancel.text
+    assert _serial_row(db_session, "356938035643809").status == STATUS_VOID
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+    # The same number is now free again.
+    again = _create_invoice(
+        client, supplier_id, "purchase", product_id, 1, ["356938035643809"]
+    )
+    db_session.expire_all()
+    rows = (
+        db_session.query(ProductSerial)
+        .filter(ProductSerial.serial_number == "356938035643809")
+        .order_by(ProductSerial.id.asc())
+        .all()
+    )
+    assert [row.status for row in rows] == [STATUS_VOID, STATUS_IN_STOCK]
+    assert rows[1].purchase_invoice_id == again["id"]
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+
+# ---------------------------------------------------------------------------
+# GET /api/serials/scan
+# ---------------------------------------------------------------------------
+
+def test_scan_resolves_a_serial_in_stock(client, db_session):
+    supplier_id = _create_ledger(client, name="Scan Supplier")
+    product_id = _create_product(client, db_session, sku="SER-SCAN-1")
+    _stock_of(client, supplier_id, product_id, ["356938035643809"])
+
+    response = client.get("/api/serials/scan", params={"code": "356938035643809"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "serial"
+    assert body["product"] is None
+    assert body["serial"]["serial_number"] == "356938035643809"
+    assert body["serial"]["status"] == STATUS_IN_STOCK
+    assert body["serial"]["product"]["id"] == product_id
+    assert body["serial"]["product"]["name"] == "iPhone 15 128GB"
+    assert body["serial"]["sales_invoice"] is None
+    assert body["serial"]["purchase_invoice"]["invoice_number"] is not None
+
+
+def test_scan_of_a_sold_serial_carries_its_sales_invoice(client, db_session):
+    """The warranty lookup: scan a handset carried back into the shop and see
+    the invoice it went out on."""
+    supplier_id = _create_ledger(client, name="Warranty Supplier")
+    customer_id = _create_ledger(client, name="Warranty Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-SCAN-SOLD")
+
+    _stock_of(client, supplier_id, product_id, ["356938035643809"])
+    sale = _create_invoice(
+        client, customer_id, "sales", product_id, 1, ["356938035643809"]
+    )
+
+    response = client.get("/api/serials/scan", params={"code": "356938035643809"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "serial"
+    assert body["serial"]["status"] == STATUS_SOLD
+    assert body["serial"]["sales_invoice"]["id"] == sale["id"]
+    assert body["serial"]["sales_invoice"]["invoice_number"] == sale["invoice_number"]
+    assert body["serial"]["sales_invoice"]["invoice_date"] is not None
+
+
+def test_scan_is_case_insensitive_and_tolerates_stray_spacing(client, db_session):
+    supplier_id = _create_ledger(client, name="Case Supplier")
+    product_id = _create_product(client, db_session, sku="SER-SCAN-CASE")
+    _stock_of(client, supplier_id, product_id, ["imei-Ab12"])
+
+    for code in ("IMEI-AB12", "imei-ab12", "  IMEI-Ab12  "):
+        response = client.get("/api/serials/scan", params={"code": code})
+        assert response.status_code == 200, f"{code}: {response.text}"
+        assert response.json()["kind"] == "serial"
+        # The row is returned as it was received, not as it was scanned.
+        assert response.json()["serial"]["serial_number"] == "imei-Ab12"
+
+
+def test_scan_falls_back_to_an_exact_product_sku(client, db_session):
+    product_id = _create_product(
+        client, db_session, sku="CABLE-USBC", name="USB-C Cable",
+        track_serials=False,
+    )
+
+    response = client.get("/api/serials/scan", params={"code": "CABLE-USBC"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "product"
+    assert body["serial"] is None
+    assert body["product"]["id"] == product_id
+    assert body["product"]["sku"] == "CABLE-USBC"
+
+
+def test_scan_sku_match_is_case_insensitive(client, db_session):
+    product_id = _create_product(
+        client, db_session, sku="CABLE-LOWER", track_serials=False
+    )
+
+    response = client.get("/api/serials/scan", params={"code": "cable-lower"})
+    assert response.status_code == 200, response.text
+    assert response.json()["kind"] == "product"
+    assert response.json()["product"]["id"] == product_id
+
+
+def test_scan_sku_match_must_be_exact_not_partial(client, db_session):
+    _create_product(client, db_session, sku="CABLE-EXACT", track_serials=False)
+
+    response = client.get("/api/serials/scan", params={"code": "CABLE"})
+    assert response.status_code == 404, response.text
+
+
+def test_scan_of_an_unknown_code_is_404_with_a_printable_message(client, db_session):
+    _create_product(client, db_session, sku="SER-SCAN-404")
+
+    response = client.get("/api/serials/scan", params={"code": "NOT-A-THING"})
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"] == 'No product or serial number found for "NOT-A-THING"'
+
+
+def test_scan_does_not_resolve_a_voided_serial(client, db_session):
+    supplier_id = _create_ledger(client, name="Scan Void Supplier")
+    product_id = _create_product(client, db_session, sku="SER-SCAN-VOID")
+
+    purchase = _create_invoice(
+        client, supplier_id, "purchase", product_id, 1, ["VOIDED-1"]
+    )
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+
+    response = client.get("/api/serials/scan", params={"code": "VOIDED-1"})
+    assert response.status_code == 404, response.text
+
+
+# ---------------------------------------------------------------------------
+# GET /api/serials/
+# ---------------------------------------------------------------------------
+
+def test_list_serials_filters_by_product_and_status(client, db_session):
+    supplier_id = _create_ledger(client, name="List Supplier")
+    customer_id = _create_ledger(client, name="List Customer", gst="27ABCDE9999F1ZW")
+    phone_id = _create_product(client, db_session, sku="SER-LIST-PHONE")
+    tablet_id = _create_product(
+        client, db_session, sku="SER-LIST-TABLET", name="iPad Air"
+    )
+
+    _stock_of(client, supplier_id, phone_id, ["P1", "P2", "P3"])
+    _stock_of(client, supplier_id, tablet_id, ["T1"])
+    _create_invoice(client, customer_id, "sales", phone_id, 1, ["P1"])
+
+    by_product = client.get("/api/serials/", params={"product_id": phone_id})
+    assert by_product.status_code == 200, by_product.text
+    assert by_product.json()["total"] == 3
+    assert {item["serial_number"] for item in by_product.json()["items"]} == {
+        "P1", "P2", "P3"
+    }
+
+    in_stock = client.get(
+        "/api/serials/", params={"product_id": phone_id, "status": "in_stock"}
+    )
+    assert in_stock.status_code == 200, in_stock.text
+    assert [item["serial_number"] for item in in_stock.json()["items"]] == ["P2", "P3"]
+
+    sold = client.get(
+        "/api/serials/", params={"product_id": phone_id, "status": "sold"}
+    )
+    assert [item["serial_number"] for item in sold.json()["items"]] == ["P1"]
+    assert sold.json()["items"][0]["sales_invoice"] is not None
+
+
+def test_list_serials_is_oldest_first(client, db_session):
+    supplier_id = _create_ledger(client, name="FIFO Supplier")
+    product_id = _create_product(client, db_session, sku="SER-FIFO")
+
+    _stock_of(client, supplier_id, product_id, ["OLD-1", "OLD-2"])
+    _stock_of(client, supplier_id, product_id, ["NEW-1"])
+
+    response = client.get(
+        "/api/serials/", params={"product_id": product_id, "status": "in_stock"}
+    )
+    assert response.status_code == 200, response.text
+    # FIFO: the shop moves the units it received first.
+    assert [item["serial_number"] for item in response.json()["items"]] == [
+        "OLD-1", "OLD-2", "NEW-1",
+    ]
+
+
+def test_list_serials_hides_voided_units_unless_asked_for(client, db_session):
+    supplier_id = _create_ledger(client, name="List Void Supplier")
+    product_id = _create_product(client, db_session, sku="SER-LIST-VOID")
+
+    purchase = _create_invoice(
+        client, supplier_id, "purchase", product_id, 1, ["GONE-1"]
+    )
+    assert client.delete(f"/api/invoices/{purchase['id']}").status_code == 200
+
+    default = client.get("/api/serials/", params={"product_id": product_id})
+    assert default.json()["total"] == 0
+
+    voided = client.get(
+        "/api/serials/", params={"product_id": product_id, "status": "void"}
+    )
+    assert [item["serial_number"] for item in voided.json()["items"]] == ["GONE-1"]
+
+
+def test_list_serials_search_matches_a_partial_number(client, db_session):
+    supplier_id = _create_ledger(client, name="Search Supplier")
+    product_id = _create_product(client, db_session, sku="SER-SEARCH")
+
+    _stock_of(
+        client, supplier_id, product_id,
+        ["356938035643809", "356938035643817", "999999999999999"],
+    )
+
+    response = client.get("/api/serials/", params={"search": "3809"})
+    assert response.status_code == 200, response.text
+    assert [item["serial_number"] for item in response.json()["items"]] == [
+        "356938035643809"
+    ]
+
+
+# ---------------------------------------------------------------------------
+# InvoiceItemOut.serial_numbers on the read paths
+# ---------------------------------------------------------------------------
+
+def test_serial_numbers_are_returned_on_create_detail_and_list(client, db_session):
+    supplier_id = _create_ledger(client, name="Read Supplier")
+    customer_id = _create_ledger(client, name="Read Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-READ")
+
+    _stock_of(client, supplier_id, product_id, ["A1", "A2"])
+    sale = _create_invoice(client, customer_id, "sales", product_id, 2, ["A1", "A2"])
+
+    # create response
+    assert sorted(_line_serials(sale)) == ["A1", "A2"]
+
+    # detail endpoint
+    detail = client.get(f"/api/invoices/{sale['id']}")
+    assert detail.status_code == 200, detail.text
+    assert sorted(_line_serials(detail.json())) == ["A1", "A2"]
+
+    # list endpoint
+    listing = client.get("/api/invoices/", params={"voucher_type": "sales"})
+    assert listing.status_code == 200, listing.text
+    listed = [inv for inv in listing.json()["items"] if inv["id"] == sale["id"]]
+    assert len(listed) == 1
+    assert sorted(_line_serials(listed[0])) == ["A1", "A2"]
+
+
+def test_untracked_product_lines_carry_an_empty_serial_list(client, db_session):
+    ledger_id = _create_ledger(client, name="Empty Serials Ledger")
+    product_id = _create_product(
+        client, db_session, sku="SER-READ-EMPTY", track_serials=False,
+        initial_quantity=10,
+    )
+
+    sale = _create_invoice(client, ledger_id, "sales", product_id, 2)
+    assert _line_serials(sale) == []
+
+    detail = client.get(f"/api/invoices/{sale['id']}")
+    assert _line_serials(detail.json()) == []
+
+
+# ---------------------------------------------------------------------------
+# Duplicating an invoice
+# ---------------------------------------------------------------------------
+
+def test_duplicating_a_serial_tracked_invoice_is_rejected(client, db_session):
+    supplier_id = _create_ledger(client, name="Dup Supplier")
+    customer_id = _create_ledger(client, name="Dup Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-DUP")
+
+    _stock_of(client, supplier_id, product_id, ["A1", "A2"])
+    sale = _create_invoice(client, customer_id, "sales", product_id, 1, ["A1"])
+
+    response = client.post(f"/api/invoices/{sale['id']}/duplicate")
+    assert response.status_code == 400, response.text
+    assert "pick serials" in response.json()["detail"]
+
+    # The original keeps its unit; no active invoice without serials is created.
+    original = client.get(f"/api/invoices/{sale['id']}")
+    assert original.status_code == 200, original.text
+    assert _line_serials(original.json()) == ["A1"]
+    assert _serial_row(db_session, "A1").sales_invoice_id == sale["id"]
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+
+# ---------------------------------------------------------------------------
+# Editing an invoice rejects a unit that is no longer available
+# ---------------------------------------------------------------------------
+
+def test_editing_a_sale_to_add_a_sold_serial_names_the_other_invoice(client, db_session):
+    supplier_id = _create_ledger(client, name="Edit Supplier")
+    customer_id = _create_ledger(client, name="Edit Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-EDIT-SOLD")
+
+    _stock_of(client, supplier_id, product_id, ["A1", "A2"])
+    other = _create_invoice(client, customer_id, "sales", product_id, 1, ["A2"])
+    sale = _create_invoice(client, customer_id, "sales", product_id, 1, ["A1"])
+
+    response = client.put(
+        f"/api/invoices/{sale['id']}",
+        json=_invoice_payload(customer_id, "sales", product_id, 2, ["A1", "A2"]),
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "Serial A2 has already been sold" in detail
+    assert other["invoice_number"] in detail
+
+    # The rejected edit left nothing behind.
+    unchanged = client.get(f"/api/invoices/{sale['id']}")
+    assert _line_serials(unchanged.json()) == ["A1"]
+    assert _serial_row(db_session, "A2").sales_invoice_id == other["id"]
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+def test_editing_a_purchase_to_add_a_registered_serial_is_rejected(client, db_session):
+    supplier_id = _create_ledger(client, name="Edit Pur Supplier")
+    product_id = _create_product(client, db_session, sku="SER-EDIT-REG")
+
+    first = _create_invoice(client, supplier_id, "purchase", product_id, 1, ["A1"])
+    second = _create_invoice(client, supplier_id, "purchase", product_id, 1, ["A2"])
+
+    response = client.put(
+        f"/api/invoices/{second['id']}",
+        json=_invoice_payload(supplier_id, "purchase", product_id, 2, ["A2", "A1"]),
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "Serial A1 is already registered to iPhone 15 128GB" in detail
+    assert first["invoice_number"] in detail
+    assert assert_serial_invariant(db_session, product_id) == 2
+
+
+def test_editing_a_sale_can_move_a_unit_to_a_different_product(client, db_session):
+    supplier_id = _create_ledger(client, name="Swap Supplier")
+    customer_id = _create_ledger(client, name="Swap Customer", gst="27ABCDE9999F1ZW")
+    phone_id = _create_product(client, db_session, sku="SER-SWAP-PHONE")
+    tablet_id = _create_product(
+        client, db_session, sku="SER-SWAP-TABLET", name="iPad Air"
+    )
+
+    _stock_of(client, supplier_id, phone_id, ["P1"])
+    _stock_of(client, supplier_id, tablet_id, ["T1"])
+    sale = _create_invoice(client, customer_id, "sales", phone_id, 1, ["P1"])
+    assert assert_serial_invariant(db_session, phone_id) == 0
+
+    edited = _update_invoice(
+        client, sale["id"], customer_id, "sales", tablet_id, 1, ["T1"]
+    )
+    assert _line_serials(edited) == ["T1"]
+    assert _serial_row(db_session, "P1").status == STATUS_IN_STOCK
+    assert _serial_row(db_session, "P1").sales_invoice_id is None
+    assert _serial_row(db_session, "T1").status == STATUS_SOLD
+    assert assert_serial_invariant(db_session, phone_id) == 1
+    assert assert_serial_invariant(db_session, tablet_id) == 0
+
+
+# ---------------------------------------------------------------------------
+# Tenant scoping of the read routes
+# ---------------------------------------------------------------------------
+
+def _other_company(db_session):
+    from src.models.company import CompanyProfile
+
+    company = CompanyProfile(
+        name="Second Shop",
+        address="Pune",
+        gst="27ZZZZZ1234F1ZH",
+        phone_number="8888888888",
+        currency_code="INR",
+    )
+    db_session.add(company)
+    db_session.commit()
+    return company.id
+
+
+def test_scan_does_not_reach_across_companies(client, db_session):
+    supplier_id = _create_ledger(client, name="Tenant Supplier")
+    product_id = _create_product(client, db_session, sku="SER-TENANT")
+    _stock_of(client, supplier_id, product_id, ["ONLY-IN-A"])
+
+    other_id = _other_company(db_session)
+
+    mine = client.get("/api/serials/scan", params={"code": "ONLY-IN-A"})
+    assert mine.status_code == 200, mine.text
+
+    theirs = client.get(
+        "/api/serials/scan",
+        params={"code": "ONLY-IN-A"},
+        headers={"X-Company-Id": str(other_id)},
+    )
+    assert theirs.status_code == 404, theirs.text
+
+
+def test_list_serials_does_not_reach_across_companies(client, db_session):
+    supplier_id = _create_ledger(client, name="Tenant List Supplier")
+    product_id = _create_product(client, db_session, sku="SER-TENANT-LIST")
+    _stock_of(client, supplier_id, product_id, ["A1", "A2"])
+
+    other_id = _other_company(db_session)
+
+    mine = client.get("/api/serials/")
+    assert mine.json()["total"] == 2
+
+    theirs = client.get("/api/serials/", headers={"X-Company-Id": str(other_id)})
+    assert theirs.status_code == 200, theirs.text
+    assert theirs.json()["total"] == 0
+    assert theirs.json()["items"] == []
+
+
+def test_editing_a_sale_to_a_quantity_the_serials_do_not_cover_is_rejected(client, db_session):
+    """A tracked line's quantity is derived from its serials, so raising the
+    quantity alone must report the serial count — not the stock shortfall that
+    follows from it."""
+    supplier_id = _create_ledger(client, name="Qty Edit Supplier")
+    customer_id = _create_ledger(client, name="Qty Edit Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-EDIT-QTY")
+
+    _stock_of(client, supplier_id, product_id, ["A1"])
+    sale = _create_invoice(client, customer_id, "sales", product_id, 1, ["A1"])
+
+    response = client.put(
+        f"/api/invoices/{sale['id']}",
+        json=_invoice_payload(customer_id, "sales", product_id, 5, ["A1"]),
+    )
+    assert response.status_code == 400, response.text
+    assert (
+        "needs 5 serial numbers for quantity 5 (1 provided)"
+        in response.json()["detail"]
+    )
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+def test_editing_a_sale_reports_the_serial_count_when_stock_is_ample(client, db_session):
+    """The companion to the case above: with enough stock behind it, the
+    inventory delta succeeds and validation reports the real problem.  The two
+    together pin the bug to the ordering, not to the message itself."""
+    supplier_id = _create_ledger(client, name="Ample Supplier")
+    customer_id = _create_ledger(client, name="Ample Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-EDIT-AMPLE")
+
+    _stock_of(
+        client, supplier_id, product_id, ["A1", "A2", "A3", "A4", "A5"]
+    )
+    sale = _create_invoice(client, customer_id, "sales", product_id, 1, ["A1"])
+
+    response = client.put(
+        f"/api/invoices/{sale['id']}",
+        json=_invoice_payload(customer_id, "sales", product_id, 5, ["A1"]),
+    )
+    assert response.status_code == 400, response.text
+    assert (
+        "needs 5 serial numbers for quantity 5 (1 provided)"
+        in response.json()["detail"]
+    )
+    assert assert_serial_invariant(db_session, product_id) == 4
+
+
+def test_creating_a_sale_reports_the_serial_problem_before_the_stock_shortfall(client, db_session):
+    """The create path gets this right — validate_for_items runs before the
+    availability check, so a bad IMEI reports itself rather than the shortfall
+    it causes."""
+    supplier_id = _create_ledger(client, name="Order Supplier")
+    customer_id = _create_ledger(client, name="Order Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-ORDER")
+
+    _stock_of(client, supplier_id, product_id, ["A1"])
+
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(customer_id, "sales", product_id, 5, ["A1"]),
+    )
+    assert response.status_code == 400, response.text
+    assert (
+        "needs 5 serial numbers for quantity 5 (1 provided)"
+        in response.json()["detail"]
+    )
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+
+# ---------------------------------------------------------------------------
+# Turning serial tracking back on must not outnumber the shelf (#918)
+# ---------------------------------------------------------------------------
+
+def _product_put_payload(**overrides):
+    payload = {
+        "name": "iPhone 15 128GB",
+        "description": "",
+        "hsn_sac": "8517",
+        "price": 100,
+        "gst_rate": 18,
+        "unit": "Pieces",
+        "allow_decimal": False,
+        "maintain_inventory": True,
+        "is_producable": False,
+        "production_cost": None,
+        "reorder_level": 0,
+        "track_serials": True,
+        "serial_numbers": None,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _in_stock_count(db_session, product_id) -> int:
+    db_session.expire_all()
+    return (
+        db_session.query(ProductSerial)
+        .filter(
+            ProductSerial.product_id == product_id,
+            ProductSerial.status == STATUS_IN_STOCK,
+        )
+        .count()
+    )
+
+
+def _inventory_quantity(db_session, product_id) -> Decimal:
+    db_session.expire_all()
+    inventory = (
+        db_session.query(Inventory).filter(Inventory.product_id == product_id).first()
+    )
+    return Decimal(str(inventory.quantity)) if inventory is not None else Decimal("0")
+
+
+def test_reenabling_tracking_with_more_serials_than_stock_is_refused(client, db_session):
+    """#918: track 5 units, turn tracking off, sell 3 untracked, turn it back on —
+    the save must be refused with both counts instead of leaving 5 serials for
+    2 units on the shelf."""
+    supplier_id = _create_ledger(client, name="BF Supplier")
+    customer_id = _create_ledger(client, name="BF Customer", gst="27AAAAA1111F1ZM")
+    product_id = _create_product(client, db_session, sku="SER-BF-REFUSE")
+
+    codes = ["A1", "A2", "A3", "A4", "A5"]
+    _stock_of(client, supplier_id, product_id, codes)
+    assert assert_serial_invariant(db_session, product_id) == 5
+
+    # Tracking off: rows deliberately stay for history.
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=False, serial_numbers=None),
+    )
+    assert response.status_code == 200, response.text
+
+    # Sell 3 units while untracked: stock drops, serial rows do not.
+    _create_invoice(client, customer_id, "sales", product_id, 3)
+    assert _inventory_quantity(db_session, product_id) == Decimal("2")
+    assert _in_stock_count(db_session, product_id) == 5
+
+    # Turning tracking back on with no serials must fail and say why.
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=[]),
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "5 serial numbers in stock but only 2 units" in detail
+    assert "iPhone 15 128GB" in detail
+
+    # Supplying serials does not bypass the check either.
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=["X9"]),
+    )
+    assert response.status_code == 400, response.text
+    assert "5 serial numbers in stock but only 2 units" in response.json()["detail"]
+
+    # The product is still untracked after the refused saves.
+    db_session.expire_all()
+    assert (
+        db_session.query(Product).filter(Product.id == product_id).one().track_serials
+        is False
+    )
+    assert _in_stock_count(db_session, product_id) == 5
+
+
+def test_reenabling_tracking_after_voiding_gone_serials_restores_invariant(client, db_session):
+    """#918 recovery path, entirely through the API: when serials in stock
+    outnumber the shelf, the save accepts exactly the serials of the units still
+    on the shelf and writes off the rest in the same request — stock and
+    in-stock serials match again without any direct DB write."""
+    supplier_id = _create_ledger(client, name="BF2 Supplier")
+    customer_id = _create_ledger(client, name="BF2 Customer", gst="27BBBBB2222F1Z9")
+    product_id = _create_product(client, db_session, sku="SER-BF-VOID")
+
+    codes = ["B1", "B2", "B3", "B4", "B5"]
+    _stock_of(client, supplier_id, product_id, codes)
+
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=False, serial_numbers=None),
+    )
+    assert response.status_code == 200, response.text
+
+    _create_invoice(client, customer_id, "sales", product_id, 3)
+    assert _inventory_quantity(db_session, product_id) == Decimal("2")
+
+    # First attempt with no serials is refused (#918).
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=[]),
+    )
+    assert response.status_code == 400, response.text
+    assert "5 serial numbers in stock but only 2 units" in response.json()["detail"]
+
+    # Re-enable naming the two units still on the shelf: the gone units'
+    # serials are voided in the same save.
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=["B1", "B2"]),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["track_serials"] is True
+    assert assert_serial_invariant(db_session, product_id) == 2
+
+    # The picker only offers the two real units.
+    response = client.get("/api/serials/", params={"product_id": product_id, "status": "in_stock"})
+    assert response.status_code == 200, response.text
+    offered = sorted(row["serial_number"] for row in response.json()["items"])
+    assert offered == ["B1", "B2"]
+
+    # The written-off units are void (not deleted) and carry the reason.
+    voided = client.get("/api/serials/", params={"product_id": product_id, "status": "void"})
+    assert voided.status_code == 200, voided.text
+    voided_rows = sorted(row["serial_number"] for row in voided.json()["items"])
+    assert voided_rows == ["B3", "B4", "B5"]
+
+
+def test_reenabling_tracking_with_unknown_kept_serial_is_refused(client, db_session):
+    """#918: the kept serials must be units actually on the shelf — naming an
+    unknown code does not bypass the write-off path."""
+    supplier_id = _create_ledger(client, name="BF5 Supplier")
+    customer_id = _create_ledger(client, name="BF5 Customer", gst="27CCCCC3333F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-BF-KEEPBAD")
+
+    _stock_of(client, supplier_id, product_id, ["E1", "E2", "E3"])
+
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=False, serial_numbers=None),
+    )
+    assert response.status_code == 200, response.text
+
+    _create_invoice(client, customer_id, "sales", product_id, 1)
+    assert _inventory_quantity(db_session, product_id) == Decimal("2")
+
+    # Two kept codes, but X9 is not an in-stock unit of this product.
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=["E1", "X9"]),
+    )
+    assert response.status_code == 400, response.text
+    assert "X9" in response.json()["detail"]
+
+    # Nothing was written off and the product is still untracked.
+    assert _in_stock_count(db_session, product_id) == 3
+    db_session.expire_all()
+    assert (
+        db_session.query(Product).filter(Product.id == product_id).one().track_serials
+        is False
+    )
+
+
+def test_reenabling_tracking_with_matching_counts_needs_no_serials(client, db_session):
+    """#918 boundary: nothing sold while untracked → serials == stock, so
+    re-enabling with an empty backfill is fine and must keep working."""
+    supplier_id = _create_ledger(client, name="BF3 Supplier")
+    product_id = _create_product(client, db_session, sku="SER-BF-MATCH")
+
+    _stock_of(client, supplier_id, product_id, ["C1", "C2", "C3"])
+    assert assert_serial_invariant(db_session, product_id) == 3
+
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=False, serial_numbers=None),
+    )
+    assert response.status_code == 200, response.text
+
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=[]),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["track_serials"] is True
+    assert assert_serial_invariant(db_session, product_id) == 3
+
+
+def test_reenabling_tracking_still_asks_for_missing_serials(client, db_session):
+    """#918 guard: the normal backfill path is unchanged — fewer serials than
+    stock still demands the difference."""
+    supplier_id = _create_ledger(client, name="BF4 Supplier")
+    customer_id = _create_ledger(client, name="BF4 Customer", gst="27CCCCC3333F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-BF-ASK")
+
+    _stock_of(client, supplier_id, product_id, ["D1"])
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=False, serial_numbers=None),
+    )
+    assert response.status_code == 200, response.text
+
+    # Two more units arrive while untracked (stock adjustment, no serials).
+    response = client.post(
+        "/api/inventory/adjust",
+        json={"product_id": product_id, "quantity": 2},
+    )
+    assert response.status_code == 200, response.text
+    assert _inventory_quantity(db_session, product_id) == Decimal("3")
+    assert _in_stock_count(db_session, product_id) == 1
+
+    # Not enough serials → 400 asking for the 2 missing ones.
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=[]),
+    )
+    assert response.status_code == 400, response.text
+    assert "provide 2 serial numbers" in response.json()["detail"]
+
+    # Providing exactly the missing two works.
+    response = client.put(
+        f"/api/products/{product_id}",
+        json=_product_put_payload(track_serials=True, serial_numbers=["D2", "D3"]),
+    )
+    assert response.status_code == 200, response.text
+    assert assert_serial_invariant(db_session, product_id) == 3
+
+
+LONG_SERIAL = "356938035643809-356938035643817 / SN-MIXER-2026-12-03-PUNE-000001"
+
+
+def test_a_serial_longer_than_the_column_is_refused_with_a_400_on_a_purchase(client, db_session):
+    assert len(LONG_SERIAL) > 64
+    ledger_id = _create_ledger(client, name="Long Serial Supplier")
+    product_id = _create_product(client, db_session, sku="SER-LONG-1")
+
+    response = client.post(
+        "/api/invoices/",
+        json=_invoice_payload(ledger_id, "purchase", product_id, 1, [LONG_SERIAL]),
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert "356938035643809" in detail and "64 characters" in detail
+
+    db_session.expire_all()
+    assert db_session.query(ProductSerial).filter(ProductSerial.product_id == product_id).count() == 0
+
+
+def test_a_serial_longer_than_the_column_is_refused_with_a_400_on_a_stock_adjustment(client, db_session):
+    product_id = _create_product(client, db_session, sku="SER-LONG-2")
+
+    response = client.post(
+        "/api/inventory/adjust",
+        json={"product_id": product_id, "quantity": 1, "serial_numbers": [LONG_SERIAL]},
+    )
+    assert response.status_code == 400, response.text
+    assert "64 characters" in response.json()["detail"]
+    db_session.expire_all()
+    assert db_session.query(ProductSerial).filter(ProductSerial.product_id == product_id).count() == 0
+
+
+def test_a_serial_of_exactly_64_characters_is_accepted(client, db_session):
+    ledger_id = _create_ledger(client, name="Max Serial Supplier")
+    product_id = _create_product(client, db_session, sku="SER-LONG-3")
+    code = "A" * 64
+
+    _create_invoice(client, ledger_id, "purchase", product_id, 1, [code])
+    db_session.expire_all()
+    assert [row.serial_number for row in db_session.query(ProductSerial).filter(ProductSerial.product_id == product_id)] == [code]
+
+
+# ---------------------------------------------------------------------------
+# A cancelled sale keeps the serials it billed (#1302)
+# ---------------------------------------------------------------------------
+
+def _resold_after_cancel(client, db_session, sku):
+    """Sell RZ1 on A, cancel A, sell RZ1 on B: the unit's link now points at B."""
+    supplier_id = _create_ledger(client, name=f"{sku} Supplier")
+    customer_id = _create_ledger(client, name=f"{sku} Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku=sku)
+    _stock_of(client, supplier_id, product_id, ["RZ1"])
+
+    first = _create_invoice(client, customer_id, "sales", product_id, 1, ["RZ1"])
+    assert client.delete(f"/api/invoices/{first['id']}").status_code == 200
+    second = _create_invoice(client, customer_id, "sales", product_id, 1, ["RZ1"])
+    return product_id, first, second
+
+
+def test_a_cancelled_sale_restores_its_serial_after_a_later_sale_of_the_unit_is_cancelled(client, db_session):
+    product_id, first, second = _resold_after_cancel(client, db_session, "SER-1302-RESTORE")
+    assert client.delete(f"/api/invoices/{second['id']}").status_code == 200
+    assert _serial_row(db_session, "RZ1").status == STATUS_IN_STOCK
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+    restore = client.post(f"/api/invoices/{first['id']}/restore")
+    assert restore.status_code == 200, restore.text
+
+    row = _serial_row(db_session, "RZ1")
+    assert row.status == STATUS_SOLD
+    assert row.sales_invoice_id == first["id"]
+    assert assert_serial_invariant(db_session, product_id) == 0
+    assert _line_serials(client.get(f"/api/invoices/{first['id']}").json()) == ["RZ1"]
+
+    # The later sale, still cancelled, keeps its record too, and cannot take the
+    # unit back while the restored invoice holds it.
+    assert _line_serials(client.get(f"/api/invoices/{second['id']}").json()) == ["RZ1"]
+    refused = client.post(f"/api/invoices/{second['id']}/restore")
+    assert refused.status_code == 400, refused.text
+    assert "RZ1" in refused.json()["detail"]
+    assert first["invoice_number"] in refused.json()["detail"]
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+def test_restoring_a_cancelled_sale_whose_unit_is_sold_on_a_live_invoice_names_that_invoice(client, db_session):
+    product_id, first, second = _resold_after_cancel(client, db_session, "SER-1302-LIVE")
+
+    refused = client.post(f"/api/invoices/{first['id']}/restore")
+    assert refused.status_code == 400, refused.text
+    assert "RZ1" in refused.json()["detail"]
+    assert second["invoice_number"] in refused.json()["detail"]
+
+    row = _serial_row(db_session, "RZ1")
+    assert row.status == STATUS_SOLD
+    assert row.sales_invoice_id == second["id"]
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+def test_a_cancelled_sale_still_shows_its_serial_after_the_unit_is_sold_again(client, db_session):
+    _product_id, first, _second = _resold_after_cancel(client, db_session, "SER-1302-SHOW")
+
+    detail = client.get(f"/api/invoices/{first['id']}")
+    assert detail.status_code == 200, detail.text
+    assert _line_serials(detail.json()) == ["RZ1"]
+
+    listing = client.get("/api/invoices/", params={"voucher_type": "sales", "show_cancelled": True})
+    assert listing.status_code == 200, listing.text
+    listed = [inv for inv in listing.json()["items"] if inv["id"] == first["id"]]
+    assert len(listed) == 1
+    assert _line_serials(listed[0]) == ["RZ1"]
+
+    pdf = client.get(f"/api/invoices/{first['id']}/pdf")
+    assert pdf.status_code == 200, pdf.text
+
+
+def test_a_cancelled_sale_line_with_no_record_restores_from_the_linked_units_as_before(client, db_session):
+    """A line saved before #1302 (billed_serials NULL) keeps the old rule."""
+    from src.models.invoice import InvoiceItem
+
+    supplier_id = _create_ledger(client, name="Legacy Restore Supplier")
+    customer_id = _create_ledger(client, name="Legacy Restore Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-1302-LEGACY")
+    _stock_of(client, supplier_id, product_id, ["RZ1"])
+    sale = _create_invoice(client, customer_id, "sales", product_id, 1, ["RZ1"])
+    assert client.delete(f"/api/invoices/{sale['id']}").status_code == 200
+
+    db_session.query(InvoiceItem).filter(InvoiceItem.invoice_id == sale["id"]).update(
+        {InvoiceItem.billed_serials: None}
+    )
+    db_session.commit()
+    assert _line_serials(client.get(f"/api/invoices/{sale['id']}").json()) == ["RZ1"]
+
+    restore = client.post(f"/api/invoices/{sale['id']}/restore")
+    assert restore.status_code == 200, restore.text
+    row = _serial_row(db_session, "RZ1")
+    assert row.status == STATUS_SOLD
+    assert row.sales_invoice_id == sale["id"]
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+# ---------------------------------------------------------------------------
+# Credit note returns (#1603)
+#
+# The credit note form lists the serials sold on a bill and works out from
+# ``GET /serials/`` which of them can still come back. These pin what it relies
+# on: a returned unit is back in stock and says which note took it, it cannot
+# come back twice, and a unit can only come back from the bill it went out on.
+# ---------------------------------------------------------------------------
+
+def _return_payload(ledger_id, invoice, serials, *, quantity=None, note_type="return"):
+    item = {"invoice_id": invoice["id"], "invoice_item_id": invoice["items"][0]["id"]}
+    if note_type == "return":
+        item["quantity"] = len(serials) if quantity is None else quantity
+    else:
+        item["discount_amount_inclusive"] = 10
+    if serials is not None:
+        item["serial_numbers"] = serials
+    return {
+        "ledger_id": ledger_id,
+        "invoice_ids": [invoice["id"]],
+        "credit_note_type": note_type,
+        "direction": "outward",
+        "items": [item],
+    }
+
+
+def _return_units(client, ledger_id, invoice, serials, **kwargs):
+    return client.post("/api/credit-notes/", json=_return_payload(ledger_id, invoice, serials, **kwargs))
+
+
+def _listed_units(client, product_id) -> dict[str, dict]:
+    response = client.get("/api/serials/", params={"product_id": product_id, "page_size": 500})
+    assert response.status_code == 200, response.text
+    return {item["serial_number"]: item for item in response.json()["items"]}
+
+
+@pytest.fixture
+def sold_two_phones(client, db_session):
+    """Three phones received, two of them sold on one bill."""
+    supplier_id = _create_ledger(client, name="CN Serial Supplier")
+    customer_id = _create_ledger(client, name="CN Serial Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-CN-RET", name="Galaxy M14 phone")
+    _stock_of(client, supplier_id, product_id, ["IMEI-1", "IMEI-2", "IMEI-3"])
+    sale = _create_invoice(client, customer_id, "sales", product_id, 2, ["IMEI-1", "IMEI-2"])
+    assert assert_serial_invariant(db_session, product_id) == 1
+    return {"customer_id": customer_id, "product_id": product_id, "sale": sale}
+
+
+def test_returning_one_serial_puts_that_unit_back_in_stock(client, db_session, sold_two_phones):
+    product_id = sold_two_phones["product_id"]
+    response = _return_units(client, sold_two_phones["customer_id"], sold_two_phones["sale"], ["IMEI-1"])
+    assert response.status_code == 201, response.text
+
+    returned = _serial_row(db_session, "IMEI-1")
+    assert returned.status == STATUS_IN_STOCK
+    # The link to the bill stays: it is how a cancelled return finds the unit.
+    assert returned.sales_invoice_id == sold_two_phones["sale"]["id"]
+    assert _serial_row(db_session, "IMEI-2").status == STATUS_SOLD
+    assert assert_serial_invariant(db_session, product_id) == 2
+
+    invoice = client.get(f"/api/invoices/{sold_two_phones['sale']['id']}").json()
+    assert invoice["credit_status"] == "partially_credited"
+    # The bill still lists both units; the form tells them apart by their status.
+    assert _line_serials(invoice) == ["IMEI-1", "IMEI-2"]
+
+
+def test_listed_serials_say_which_credit_note_took_a_unit_back(client, sold_two_phones):
+    note = _return_units(client, sold_two_phones["customer_id"], sold_two_phones["sale"], ["IMEI-1"])
+    assert note.status_code == 201, note.text
+
+    units = _listed_units(client, sold_two_phones["product_id"])
+    assert units["IMEI-1"]["status"] == "in_stock"
+    assert units["IMEI-1"]["sales_invoice"]["id"] == sold_two_phones["sale"]["id"]
+    assert units["IMEI-1"]["note"] == f"Returned on credit note {note.json()['credit_note_number']}"
+    assert units["IMEI-2"]["status"] == "sold"
+    assert units["IMEI-2"]["note"] is None
+
+
+def test_a_serial_cannot_be_returned_twice(client, db_session, sold_two_phones):
+    first = _return_units(client, sold_two_phones["customer_id"], sold_two_phones["sale"], ["IMEI-1"])
+    assert first.status_code == 201, first.text
+
+    again = _return_units(client, sold_two_phones["customer_id"], sold_two_phones["sale"], ["IMEI-1"])
+    assert again.status_code == 400, again.text
+    # The form matches on this opening to show the refusal under the list.
+    assert again.json()["detail"].startswith("Serial IMEI-1 ")
+    assert assert_serial_invariant(db_session, sold_two_phones["product_id"]) == 2
+
+
+def test_a_serial_sold_on_another_bill_cannot_be_returned_on_this_one(client, db_session, sold_two_phones):
+    customer_id = sold_two_phones["customer_id"]
+    product_id = sold_two_phones["product_id"]
+    other_sale = _create_invoice(client, customer_id, "sales", product_id, 1, ["IMEI-3"])
+
+    response = _return_units(client, customer_id, sold_two_phones["sale"], ["IMEI-3"])
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith("Serial IMEI-3 ")
+    assert _serial_row(db_session, "IMEI-3").sales_invoice_id == other_sale["id"]
+    assert _serial_row(db_session, "IMEI-3").status == STATUS_SOLD
+    assert assert_serial_invariant(db_session, product_id) == 0
+
+
+def test_a_returned_serial_sold_again_names_its_new_bill(client, db_session, sold_two_phones):
+    customer_id = sold_two_phones["customer_id"]
+    product_id = sold_two_phones["product_id"]
+    assert _return_units(client, customer_id, sold_two_phones["sale"], ["IMEI-1"]).status_code == 201
+    resale = _create_invoice(client, customer_id, "sales", product_id, 1, ["IMEI-1"])
+
+    unit = _listed_units(client, product_id)["IMEI-1"]
+    assert unit["status"] == "sold"
+    assert unit["sales_invoice"]["id"] == resale["id"]
+    # And the first bill can no longer take it back.
+    refused = _return_units(client, customer_id, sold_two_phones["sale"], ["IMEI-1"])
+    assert refused.status_code == 400, refused.text
+    assert assert_serial_invariant(db_session, product_id) == 1
+
+
+def test_a_return_needs_one_serial_per_unit(client, db_session, sold_two_phones):
+    response = _return_units(
+        client, sold_two_phones["customer_id"], sold_two_phones["sale"], [], quantity=1
+    )
+    assert response.status_code == 400, response.text
+    assert "provide 1 serial number for this return (0 provided)" in response.json()["detail"]
+    assert _serial_row(db_session, "IMEI-1").status == STATUS_SOLD
+    assert assert_serial_invariant(db_session, sold_two_phones["product_id"]) == 1
+
+
+def test_a_discount_note_on_a_serial_bill_takes_no_serials(client, db_session, sold_two_phones):
+    customer_id = sold_two_phones["customer_id"]
+    refused = _return_units(client, customer_id, sold_two_phones["sale"], ["IMEI-1"], note_type="discount")
+    assert refused.status_code == 422, refused.text
+
+    discount = _return_units(client, customer_id, sold_two_phones["sale"], None, note_type="discount")
+    assert discount.status_code == 201, discount.text
+    assert _serial_row(db_session, "IMEI-1").status == STATUS_SOLD
+    assert assert_serial_invariant(db_session, sold_two_phones["product_id"]) == 1
+
+
+def test_cancelling_the_return_sends_the_unit_back_to_the_customer(client, db_session, sold_two_phones):
+    note = _return_units(client, sold_two_phones["customer_id"], sold_two_phones["sale"], ["IMEI-2"])
+    assert note.status_code == 201, note.text
+
+    cancelled = client.post(f"/api/credit-notes/{note.json()['id']}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    unit = _serial_row(db_session, "IMEI-2")
+    assert unit.status == STATUS_SOLD
+    assert unit.sales_invoice_id == sold_two_phones["sale"]["id"]
+    assert assert_serial_invariant(db_session, sold_two_phones["product_id"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# A supplier credit note names the serials going back (#1608)
+# ---------------------------------------------------------------------------
+
+
+def _send_back_units(client, supplier_id, purchase, serials, number="SUP-CN-1608", quantity=None):
+    return client.post("/api/credit-notes/", json={
+        "ledger_id": supplier_id,
+        "invoice_ids": [purchase["id"]],
+        "credit_note_type": "return",
+        "direction": "inward",
+        "supplier_credit_note_number": number,
+        "supplier_credit_note_date": india_today().isoformat(),
+        "items": [{
+            "invoice_id": purchase["id"],
+            "invoice_item_id": purchase["items"][0]["id"],
+            "quantity": len(serials) if quantity is None else quantity,
+            "serial_numbers": serials,
+        }],
+    })
+
+
+@pytest.fixture
+def bought_three_phones(client, db_session):
+    supplier_id = _create_ledger(client, name="Back-to-supplier Supplier")
+    customer_id = _create_ledger(client, name="Back-to-supplier Customer", gst="27ABCDE9999F1ZW")
+    product_id = _create_product(client, db_session, sku="SER-CN-SUP", name="Galaxy M14 phone")
+    purchase = _stock_of(client, supplier_id, product_id, ["SUP-1", "SUP-2", "SUP-3"])
+    return {"supplier_id": supplier_id, "customer_id": customer_id, "product_id": product_id, "purchase": purchase}
+
+
+def test_a_supplier_return_takes_the_ticked_units_out_of_stock(client, db_session, bought_three_phones):
+    b = bought_three_phones
+    note = _send_back_units(client, b["supplier_id"], b["purchase"], ["SUP-1"])
+    assert note.status_code == 201, note.text
+    assert _serial_row(db_session, "SUP-1").status == STATUS_VOID
+    assert assert_serial_invariant(db_session, b["product_id"]) == 2
+
+    # The default list leaves it out; asking for void shows it with the note the form reads.
+    assert "SUP-1" not in _listed_units(client, b["product_id"])
+    voided = client.get("/api/serials/", params={"product_id": b["product_id"], "status": "void"}).json()["items"]
+    assert [(u["serial_number"], u["note"]) for u in voided] == [
+        ("SUP-1", f"Returned to supplier on credit note {note.json()['credit_note_number']}")
+    ]
+    # The bill still lists all three units, in order.
+    invoice = client.get(f"/api/invoices/{b['purchase']['id']}").json()
+    assert _line_serials(invoice) == ["SUP-1", "SUP-2", "SUP-3"]
+
+
+def test_a_supplier_return_refuses_a_unit_sent_back_or_sold_with_a_refusal_the_form_can_match(client, db_session, bought_three_phones):
+    b = bought_three_phones
+    assert _send_back_units(client, b["supplier_id"], b["purchase"], ["SUP-1"]).status_code == 201
+    sale = _create_invoice(client, b["customer_id"], "sales", b["product_id"], 1, ["SUP-2"])
+
+    again = _send_back_units(client, b["supplier_id"], b["purchase"], ["SUP-1"], number="SUP-CN-2")
+    assert again.status_code == 400, again.text
+    assert again.json()["detail"].startswith("Serial SUP-1 ")
+
+    sold = _send_back_units(client, b["supplier_id"], b["purchase"], ["SUP-2"], number="SUP-CN-3")
+    assert sold.status_code == 400, sold.text
+    assert sold.json()["detail"].startswith("Serial SUP-2 has already been sold")
+    assert sale["invoice_number"] in sold.json()["detail"]
+    assert _serial_row(db_session, "SUP-2").status == STATUS_SOLD
+    assert assert_serial_invariant(db_session, b["product_id"]) == 1
+
+
+def test_a_supplier_return_needs_one_serial_per_unit(client, db_session, bought_three_phones):
+    b = bought_three_phones
+    response = _send_back_units(client, b["supplier_id"], b["purchase"], [], quantity=1)
+    assert response.status_code == 400, response.text
+    assert "provide 1 serial number for this return (0 provided)" in response.json()["detail"]
+    assert assert_serial_invariant(db_session, b["product_id"]) == 3

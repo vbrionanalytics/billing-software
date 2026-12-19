@@ -1,0 +1,79 @@
+from pydantic import BaseModel, Field, field_validator
+from typing import Optional
+from datetime import datetime
+
+from src.core.document_limits import QUANTITY_STORAGE_CUTOFF
+from src.core.quantity import Quantity
+
+
+class BOMComponentOut(BaseModel):
+    """BOM component with product details"""
+    id: int
+    product_id: int
+    component_product_id: int
+    quantity_required: float
+    created_at: Optional[datetime] = None
+    
+    # Denormalized component product info
+    component_sku: str
+    component_name: str
+    component_price: float
+    component_unit: str
+    component_allow_decimal: bool
+    # Added for the Produce page (#1342): stock on hand now (0 with no stock
+    # record), and whether the part keeps stock at all (production skips parts
+    # that don't, so they can never be "short").
+    component_maintain_inventory: bool = True
+    component_stock: float = 0.0
+
+
+class BOMCreate(BaseModel):
+    """Create a new BOM entry"""
+    product_id: int
+    component_product_id: int
+    quantity_required: Quantity = Field(gt=0, lt=QUANTITY_STORAGE_CUTOFF, allow_inf_nan=False)
+
+
+class BOMUpdate(BaseModel):
+    """Update a BOM entry"""
+    quantity_required: Quantity = Field(gt=0, lt=QUANTITY_STORAGE_CUTOFF, allow_inf_nan=False)
+
+
+class ProduceRequest(BaseModel):
+    """Request to produce an item"""
+    product_id: int
+    quantity: Quantity = Field(gt=0, allow_inf_nan=False)
+    notes: Optional[str] = None
+
+    @field_validator("notes")
+    @classmethod
+    def _blank_notes_become_none(cls, value: Optional[str]) -> Optional[str]:
+        """Treat blank/whitespace-only notes as no notes."""
+        if value is not None:
+            value = value.strip()
+            if not value:
+                return None
+        return value
+
+
+class ProductionTransactionOut(BaseModel):
+    """Production transaction response"""
+    id: int
+    company_id: int
+    product_id: int
+    quantity_produced: float
+    user_id: int
+    notes: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class PaginatedProductionTransactionOut(BaseModel):
+    """Paginated production transactions"""
+    items: list[ProductionTransactionOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int

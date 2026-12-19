@@ -1,0 +1,128 @@
+---
+description: "Add products with HSN codes, prices and GST rates, adjust stock, set low-stock alerts, and import or export your catalogue as CSV."
+---
+
+# Products and stock
+
+**Catalogue → Products & Stock** holds everything you sell or buy. A product and its stock are one record, so you change prices and see what is on the shelf in the same place.
+
+![The Products & stock page with prices, stock levels and low-stock flags](/screens/catalogue.webp)
+
+Everyone can view the catalogue. Only admins and managers can add, change or delete products or adjust stock. Staff who try get the message "Insufficient permissions".
+
+## Add a product
+
+1. Click **New product**.
+2. Fill in the details:
+
+   | Field | What to enter |
+   |---|---|
+   | **Product name** | Required. This is what appears on invoices. |
+   | **SKU** | Your own item code. Optional: leave it blank and one is made from the name, for example **Widget Pro 500ml** becomes WIDGET-PRO-500ML. Unique within the company, and saved in capitals. |
+   | **Selling price** | Required. Zero or more. |
+   | **Purchase price** | Optional. Analytics uses it to work out cost and profit. |
+   | **GST rate** | Required. Choose from the list, or **Other rate…** for another supported rate. For a company with a GSTIN, the allowed rates are 0, 0.1, 0.25, 1, 1.5, 3, 5, 6, 7.5, 12, 18, 28 and 40%. Companies without a GSTIN can use other rates from 0 to 100. Choose **0% (no GST)** only for items that are exempt or nil-rated. |
+   | **HSN / SAC** | Optional, but if you fill it in it must have 4, 6 or 8 digits. |
+   | **Unit** | Pieces, Kg, g, m, l, Ounce, or **Custom...** for your own, such as Dozen. |
+   | **Reorder level** | Stock at or below this is flagged as low. Leave at 0 to never flag. |
+   | **Description** | Optional. |
+
+   **Purchase price**, **Reorder level**, **Description** and the tracking options below sit under **More options**. Tick it to show them. The form remembers whether you left it open, and the options you used on your last new product stay on show even when it is closed. A product you edit always shows the options it uses.
+
+3. Under **How this product is tracked**, tick what applies:
+   - **Keep count of stock for this product**: a counted product can only be sold while it is in stock. Turn this off for services and anything you do not count. There is no separate "service" type. A new product starts with this on if your company already counts stock for any product. A new company's products start with it off, so you can bill them straight away; tick it, or click **Count stock for this item**, when you want the app to keep count.
+   - **Allow fractional quantities**: for weights and lengths, such as 2.5 Kg.
+   - **Track individual serial numbers / IMEIs**: see [Serial numbers](./serials).
+   - **This product is manufactured in-house**: see [Manufacturing](./manufacturing).
+4. Under **What is on the shelf today**, enter how many you have now. If you leave it at 0 while counting stock, the app warns you that you cannot sell the product until you add stock, but you can still save it. If the product does not count stock, this section says so instead of asking for a quantity.
+5. Click **Create product**.
+
+::: warning HSN codes the GST portal will reject
+If you enter a correctly formatted HSN code that is not on GST's list, the product still saves, but you see a warning that the GST portal will reject it in GSTR-1. Fix the code before you file.
+:::
+
+## Find products
+
+- The **All items**, **Low stock** and **Not stocked** tabs split the list. Low stock only includes products with a reorder level above 0.
+- The search box matches name, SKU and serial number, including serials already sold.
+- The **Serials** dropdown narrows the list to serial-tracked products or the rest.
+- Click a column heading to sort, and click again to reverse. Your filters are kept if you refresh or go back.
+
+The amber **low on this page** chip at the top jumps straight to the Low stock tab.
+
+## Change a product
+
+Each row has two buttons on the right. They stay in view when the table scrolls sideways.
+
+- **Edit**: change name, SKU, prices, reorder level and GST rate in the row.
+- **⋯** (More actions): opens a menu with the rest.
+
+| Menu item | What it does |
+|---|---|
+| **All settings** | Opens the full form. |
+| **Duplicate** | Starts a new product with everything copied except the SKU, opening stock and serials. A bill of materials is not copied. |
+| **Serial numbers** | Serial-tracked products only. Lists every serial and where it went. |
+| **Bill of materials** | Made-in-house products only. |
+| **Publish to marketplace** | Only when a marketplace is connected. See [Marketplace](../marketplace/). |
+| **Delete** | Deletes the product, if nothing depends on it. |
+
+On a phone, each row shows these actions as icons instead.
+
+## Adjust stock
+
+You cannot type a new stock figure into a product. Stock only changes through an adjustment, so there is always a record of why it moved.
+
+1. Click the stock number in the row.
+2. In **Change**, enter a positive number to add stock or a negative number to remove it. A preview shows the new total.
+3. Enter a **Reason**. It is optional when adding but required when removing.
+4. Click **Apply adjustment**.
+
+You cannot remove more than you have. Whole-unit products only accept whole numbers. For serial-tracked products you must scan exactly as many serials as the units you are adding or removing.
+
+Invoices, credit notes and production also move stock automatically, so use an adjustment only for things like damage, loss or a stock count.
+
+## Delete a product
+
+Deleting cannot be undone, and it is blocked if the product is:
+
+- on any sales or purchase invoice, or on a quotation
+- serial-tracked with serial records
+- linked to a marketplace listing, product or order
+- a component in another product's bill of materials
+- part of your production history
+
+There is no archive option. If a product you no longer sell has history, leave it in place. Turning off **Maintain inventory for this product** takes it out of your stock counts.
+
+## Export the catalogue
+
+- **CSV** downloads everything matching the current filters, not only the current page.
+- **Report** opens a printable product catalogue in a new window. Allow pop-ups for the site if the browser blocks it. It covers up to 5,000 products.
+
+## Import from a CSV file
+
+Use this to load a catalogue from another system or to update prices in bulk.
+
+1. Click **Import**, then **Download template**. The template is an export of your current catalogue, so it has the right columns.
+2. Edit the file and save it as CSV. In Excel, **CSV UTF-8 (Comma delimited)** is best. Excel's plain **CSV (Comma delimited)** and **Unicode Text** also work. An .xlsx file does not: save it as CSV first.
+3. Choose the file and click **Import and update items**. Nothing uploads until you click this.
+
+**Item Name** and **Item Code** (or Name and SKU) are required. The other columns are Purchase Price, Selling Price, Current Stock, Reorder Level, Description, HSN Code, Unit and Tax. Tax can also be headed **GST**, **GST Rate** or **Tax Rate**. Headings ignore case and spacing, and any extra columns are ignored.
+
+Rows are matched on Item Code:
+
+- **New code:** a product is created with stock maintained. Missing columns use defaults, including Pieces for a missing or blank Unit.
+- **Existing code:** a column omitted from the file leaves the existing value alone.
+
+::: warning Blank cells overwrite values
+For an existing product, a blank cell in a supplied Selling Price, Purchase Price, Tax or Reorder Level column is saved as **0**. A supplied Current Stock column also overwrites the stock figure, with a blank cell meaning **0**, unless the product is serial-tracked. Blank Description, HSN Code and Unit cells leave those values alone.
+:::
+
+The import works row by row. Bad rows are skipped and the good ones are saved, and the result screen shows the numbers created, updated and skipped, with the reason for each problem. Row 2 is the first data row. You can safely import the same file again after fixing it.
+
+Importing cannot turn on serial tracking, fractional quantities or the service setting. Change those on the product itself.
+
+## Older rates and purchases
+
+An older product with a rate outside the supported slabs can still be renamed or edited if its rate stays the same. Correct the rate before using it on a new sales invoice or delivery challan. CSV imports report an invalid rate for that row and continue with the other rows.
+
+An unchanged line on an older sale or challan can be kept when editing other details. Duplicating it or converting a quotation/challan creates a new sale, which must use a supported effective rate. Purchase invoices save successfully and keep the supplier’s rate. A credit note against an older unsupported rate can still be saved, with a warning to correct the source invoice first. Existing records, PDFs and reports remain readable; GSTR-1 JSON export still refuses unsupported rates until corrected.

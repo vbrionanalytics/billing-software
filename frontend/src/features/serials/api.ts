@@ -1,0 +1,112 @@
+import axios from 'axios';
+import api, { getApiErrorMessage } from '../../api/client';
+import type { PaginatedSerials, ScanResult, Serial, SerialStatus } from './types';
+
+export type AvailableSerialFilters = {
+  productId: number;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+  /** Omit to get every unit except voided ones — what the warranty drawer wants. */
+  status?: SerialStatus | null;
+};
+
+/**
+ * The scan bar's only lookup. A code that matches nothing is a 404 carrying a
+ * message written for the shopkeeper, so it is returned as `null` rather than
+ * thrown — the caller prints the detail and carries on scanning. Everything
+ * else (offline, 500, an expired token) is still a throw, because those are not
+ * answers about the code.
+ */
+export type ScanLookup =
+  | { found: true; result: ScanResult }
+  | { found: false; detail: string };
+
+export async function scanCode(
+  code: string,
+  /**
+   * Which voucher the scanner is pointed at. Sent as a header, not a query
+   * param, because the lookup itself does not depend on it: it is there so the
+   * scan event the backend captures can tell receiving stock apart from selling
+   * it, a distinction that otherwise exists only in the composer.
+   */
+  mode?: 'sales' | 'purchase',
+): Promise<ScanLookup> {
+  try {
+    const res = await api.get<ScanResult>('/serials/scan', {
+      params: { code },
+      headers: mode ? { 'X-Scan-Mode': mode } : undefined,
+    });
+    return { found: true, result: res.data };
+  } catch (err) {
+    if (axios.isAxiosError(err) && err.response?.status === 404) {
+      return { found: false, detail: getApiErrorMessage(err, 'Not in stock — check the code, or receive it on a purchase entry first.') };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Serials for one product, oldest first so FIFO is the default pick.
+ *
+ * Defaults to in-stock — the picker only ever offers sellable units. Pass
+ * `status: null` for the full history a warranty lookup needs.
+ */
+export async function fetchAvailableSerials(filters: AvailableSerialFilters): Promise<PaginatedSerials> {
+  const params: Record<string, string | number> = {
+    product_id: filters.productId,
+    page: filters.page ?? 1,
+    page_size: filters.pageSize ?? 50,
+  };
+
+  const status = filters.status === undefined ? 'in_stock' : filters.status;
+  if (status) {
+    params.status = status;
+  }
+
+  if (filters.search?.trim()) {
+    params.search = filters.search.trim();
+  }
+
+  const res = await api.get<PaginatedSerials>('/serials/', { params });
+  return res.data;
+}
+
+/**
+ * Every in-stock unit of one product, oldest first, across all pages (500 a page).
+ * The "which serials are still in your shop?" picker needs the whole list, not a count.
+ */
+export async function fetchAllInStockSerials(productId: number): Promise<Serial[]> {
+  const pageSize = 500;
+  const first = await fetchAvailableSerials({ productId, page: 1, pageSize });
+  const units = [...first.items];
+  for (let page = 2; page <= first.total_pages; page += 1) {
+    units.push(...(await fetchAvailableSerials({ productId, page, pageSize })).items);
+  }
+  return units;
+}
+
+/**
+ * Every unit of one product except voided ones, oldest first, across all pages.
+ *
+ * The credit note form needs the state of each unit a bill sold (still with the
+ * customer, returned, sold again), and a unit on an old bill can sit past the
+ * first page of a product with many units, so the pages are read to the end.
+ */
+export async function fetchAllProductSerials(
+  productId: number,
+  /** Add the voided units too: a unit sent back to the supplier is voided (#1608). */
+  options: { includeVoid?: boolean } = {},
+): Promise<Serial[]> {
+  const pageSize = 500;
+  const readAll = async (status: SerialStatus | null): Promise<Serial[]> => {
+    const first = await fetchAvailableSerials({ productId, status, page: 1, pageSize });
+    const units = [...first.items];
+    for (let page = 2; page <= first.total_pages; page += 1) {
+      units.push(...(await fetchAvailableSerials({ productId, status, page, pageSize })).items);
+    }
+    return units;
+  };
+  const units = await readAll(null);
+  return options.includeVoid ? [...units, ...(await readAll('void'))] : units;
+}

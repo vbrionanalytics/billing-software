@@ -1,0 +1,537 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import api, { getApiErrorMessage } from '../api/client';
+import StatusToasts from '../components/StatusToasts';
+import PaperSizePicker from '../components/PaperSizePicker';
+import useMediaQuery, { NARROW_QUERY } from '../hooks/useMediaQuery';
+import { usePaperChoice } from '../hooks/usePaperChoice';
+import ScopeBar, { Metric } from '../components/ScopeBar';
+import DateRangePresets from '../components/DateRangePresets';
+import LoadingState from '../components/LoadingState';
+import { LoadFailed, LoadFailedPanel } from '../components/LoadFailed';
+import { useLoadStatus } from '../hooks/useLoadStatus';
+import { loadView } from '../utils/loadStatus';
+import FirstBillEmptyState from '../components/FirstBillEmptyState';
+import { useCompanyHasInvoice } from '../features/firstInvoiceTour/useCompanyHasInvoice';
+import { isFirstRun } from '../utils/getStarted';
+import { showFirstBillAboveFilters } from '../utils/firstBillBlock';
+import type { CompanyProfile, DayBook, DayBookEntry } from '../types/api';
+import formatCurrency, { formatDate, plural } from '../utils/formatting';
+import { toIsoDate } from '../utils/dateRanges';
+import { buildDayBookParams, parseDayBookFilters, resolveVoucherType } from '../utils/dayBookFilters';
+import { useFY } from '../context/FYContext';
+
+function defaultDateRange() {
+  const today = new Date();
+  const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
+
+  return {
+    fromDate: toIsoDate(firstDay),
+    toDate: toIsoDate(today),
+  };
+}
+
+/** `sales` → `sales`, `credit note` → `credit-note`; the modifier suffix. */
+function tagModifier(voucherType: string) {
+  return voucherType.trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
+/** Vouchers arrive newest-first; a day book is read a day at a time, so the
+ *  rows are banded under the date they fell on rather than repeating it. */
+function groupByDay(entries: DayBookEntry[]) {
+  const days: { date: string; entries: DayBookEntry[] }[] = [];
+
+  for (const entry of entries) {
+    const date = entry.date.slice(0, 10);
+    const last = days[days.length - 1];
+    if (last && last.date === date) last.entries.push(entry);
+    else days.push({ date, entries: [entry] });
+  }
+
+  return days;
+}
+
+export function dayBookEntryHref(
+  entry: Pick<DayBookEntry, 'entry_type' | 'entry_id' | 'reference_number'>,
+): string | null {
+  if (!entry.reference_number) return null;
+  if (entry.entry_type === 'invoice') return `/invoices-view?invoice_id=${entry.entry_id}`;
+  if (entry.entry_type === 'credit_note') return `/credit-notes?cn_id=${entry.entry_id}`;
+  return null;
+}
+
+/** An amount with its side. The " Dr" or " Cr" shows only on a phone, where no
+ *  column heading names the side. Zero has no side. */
+function SidedAmount({ amount, side, currencyCode }: { amount: number; side: 'Dr' | 'Cr'; currencyCode: string }) {
+  return (
+    <>
+      {formatCurrency(amount, currencyCode)}
+      {amount > 0 ? <span className="register__side"> {side}</span> : null}
+    </>
+  );
+}
+
+type DayBookRegisterProps = {
+  days: { date: string; entries: DayBookEntry[] }[];
+  activeCurrencyCode: string;
+  filtered: boolean;
+  visibleTotals: { debit: number; credit: number };
+  onOpenEntry: (href: string) => void;
+};
+
+export function DayBookRegister({
+  days,
+  activeCurrencyCode,
+  filtered,
+  visibleTotals,
+  onOpenEntry,
+}: DayBookRegisterProps) {
+  return (
+    <div className="register-scroll">
+      <div className="register">
+        <div className="register__head" role="row">
+          <span className="register__date">Date</span>
+          <span>Voucher</span>
+          <span>Ledger</span>
+          <span>Particulars</span>
+          <span className="register__num">Debit</span>
+          <span className="register__num">Credit</span>
+        </div>
+
+        {days.map((day) => (
+          <div key={day.date} className="register__day-group">
+            <div className="register__day">
+              <span>{formatDate(day.date)}</span>
+              <span className="register__day-count">
+                {day.entries.length} {day.entries.length === 1 ? 'voucher' : 'vouchers'}
+              </span>
+            </div>
+
+            {day.entries.map((entry, idx) => {
+              const href = dayBookEntryHref(entry);
+              return (
+                <div
+                  key={`${entry.entry_type}-${entry.entry_id}-${idx}`}
+                  className={href ? 'register__row register__row--link' : 'register__row'}
+                  onClick={href ? (e) => {
+                    if ((e.target as HTMLElement).closest('a')) return;
+                    onOpenEntry(href);
+                  } : undefined}
+                >
+                  <span className="register__date">{formatDate(entry.date)}</span>
+                  <span className="register__cell register__voucher">
+                    <span className={`register__tag register__tag--${tagModifier(entry.voucher_type)}`}>
+                      {entry.voucher_type}
+                    </span>
+                    {entry.reference_number ? (
+                      href ? (
+                        <Link
+                          to={href}
+                          className="register__ref ledger-contact-link"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {entry.reference_number}
+                        </Link>
+                      ) : (
+                        <span className="register__ref">{entry.reference_number}</span>
+                      )
+                    ) : null}
+                  </span>
+                  <span className="register__cell register__ledger">{entry.ledger_name}</span>
+                  <span className="register__cell register__particulars table-subtext">{entry.particulars}</span>
+                  <span className={`register__num register__debit${entry.debit > 0 ? '' : ' register__num--empty'}`}>
+                    {entry.debit > 0
+                      ? <SidedAmount amount={entry.debit} side="Dr" currencyCode={activeCurrencyCode} />
+                      : <span className="register__nil">—</span>}
+                  </span>
+                  <span className={`register__num register__credit${entry.credit > 0 ? '' : ' register__num--empty'}`}>
+                    {entry.credit > 0
+                      ? <SidedAmount amount={entry.credit} side="Cr" currencyCode={activeCurrencyCode} />
+                      : <span className="register__nil">—</span>}
+                  </span>
+                  {href ? <span className="register__chevron" aria-hidden="true">›</span> : null}
+                </div>
+              );
+            })}
+          </div>
+        ))}
+
+        <div className="register__foot">
+          {/* The date cell drops out of the grid on a narrow page, so
+              the footer's leading spacer has to drop with it. */}
+          <span className="register__date" />
+          <span />
+          <span />
+          <span className="register__foot-label">{filtered ? 'Filtered total' : 'Period total'}</span>
+          <span className="register__num register__debit">
+            <SidedAmount amount={visibleTotals.debit} side="Dr" currencyCode={activeCurrencyCode} />
+          </span>
+          <span className="register__num register__credit">
+            <SidedAmount amount={visibleTotals.credit} side="Cr" currencyCode={activeCurrencyCode} />
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function DayBookPage() {
+  const navigate = useNavigate();
+  const { activeFY } = useFY();
+  const [period, setPeriod] = useState(() => ({
+    fromDate: activeFY?.start_date ?? defaultDateRange().fromDate,
+    toDate: activeFY?.end_date ?? defaultDateRange().toDate,
+  }));
+  const [dayBook, setDayBook] = useState<DayBook | null>(null);
+  const [company, setCompany] = useState<CompanyProfile | null>(null);
+  // Search and voucher filter live in the URL, like the Catalogue page, so a
+  // refresh, a back navigation or a shared link keeps the view. The date
+  // range keeps its own handling and is deliberately not a URL param here.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { search, voucherType: requestedVoucherType } = parseDayBookFilters(searchParams);
+  const load = useLoadStatus();
+  const { loading, failed, firstLoadFailed, reason } = loadView(load.state);
+  const { start, succeed, fail } = load;
+  // Try again bumps these to repeat the vouchers and the currency request (#1778).
+  const [reloadKey, setReloadKey] = useState(0);
+  const [companyKey, setCompanyKey] = useState(0);
+  const [companyError, setCompanyError] = useState('');
+  const [downloading, setDownloading] = useState<'pdf' | 'csv' | null>(null);
+  const [error, setError] = useState('');
+  const [paper, setPaper, requestPaper] = usePaperChoice(true);
+
+  const activeCurrencyCode = company?.currency_code || 'INR';
+  const isNarrow = useMediaQuery(NARROW_QUERY);
+
+  // A period change reruns this effect; the cleanup flips `cancelled` so a
+  // slow response from an older date range can no longer win the race.
+  useEffect(() => {
+    let cancelled = false;
+
+    (async () => {
+      try {
+        start();
+        setError('');
+
+        const response = await api.get<DayBook>('/ledgers/day-book', {
+          params: {
+            from_date: period.fromDate,
+            to_date: period.toDate,
+          },
+        });
+
+        if (cancelled) return;
+        setDayBook(response.data);
+        succeed();
+      } catch (err) {
+        if (cancelled) return;
+        setDayBook(null);
+        // The first load shows only the message, so no toast (#1778).
+        setError(fail(err, 'Unable to load day book') ?? '');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [period.fromDate, period.toDate, reloadKey, start, succeed, fail]);
+
+  // Company settings never change with the period, so this loads once on
+  // mount instead of riding along with every day book fetch.
+  useEffect(() => {
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const response = await api.get<CompanyProfile>('/company/');
+        if (!cancelled) {
+          setCompany(response.data);
+          setCompanyError('');
+        }
+      } catch (err) {
+        if (!cancelled) setCompanyError(getApiErrorMessage(err, 'Unable to load company'));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [companyKey]);
+
+  // Re-initialise date range when active FY changes
+  useEffect(() => {
+    setPeriod({
+      fromDate: activeFY?.start_date ?? defaultDateRange().fromDate,
+      toDate: activeFY?.end_date ?? defaultDateRange().toDate,
+    });
+  }, [activeFY]);
+
+  // Memoised rather than `dayBook?.entries ?? []`: the bare fallback is a fresh
+  // array on every render, which re-ran every derivation below it.
+  const allEntries = useMemo(() => dayBook?.entries ?? [], [dayBook]);
+
+  // The voucher kinds actually present, so the filter never offers a choice
+  // that empties the register.
+  const voucherTypes = useMemo(
+    () => [...new Set(allEntries.map((entry) => entry.voucher_type).filter(Boolean))].sort(),
+    [allEntries],
+  );
+
+  // An unknown `type` in the URL falls back to `all` rather than an empty
+  // register. While entries are still loading the available list is empty,
+  // so resolveVoucherType passes the requested value through and the
+  // decision is made once the entries are known.
+  const voucherType = resolveVoucherType(requestedVoucherType, voucherTypes);
+
+  // Replace, never push: typing must not stack a history entry per keystroke,
+  // and a filter change should not trap Back behind every nudge either.
+  function updateDayBookFilters(patch: { search?: string; voucherType?: string }) {
+    setSearchParams(
+      buildDayBookParams({ search, voucherType, ...patch }, searchParams),
+      { replace: true },
+    );
+  }
+
+  // Once the entries are known, drop an unknown `type` from the URL so the
+  // link itself becomes the view the page actually shows.
+  useEffect(() => {
+    if (dayBook && requestedVoucherType !== 'all' && !voucherTypes.includes(requestedVoucherType)) {
+      setSearchParams(
+        buildDayBookParams({ search, voucherType: 'all' }, searchParams),
+        { replace: true },
+      );
+    }
+  }, [dayBook, requestedVoucherType, voucherTypes, search, searchParams, setSearchParams]);
+
+  // Narrowing the loaded period is a scan of at most a few thousand rows, and
+  // doing it here rather than server-side keeps it instant as you type.
+  const entries = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+
+    return allEntries.filter((entry) => {
+      if (voucherType !== 'all' && entry.voucher_type !== voucherType) return false;
+      if (!needle) return true;
+      return [entry.reference_number, entry.ledger_name, entry.particulars, entry.voucher_type]
+        .some((field) => field?.toLowerCase().includes(needle));
+    });
+  }, [allEntries, search, voucherType]);
+
+  const filtered = entries.length !== allEntries.length;
+
+  // The footer totals what is on screen; the bar carries the period's own
+  // totals, so a filtered view never quietly restates a different number as
+  // "the period".
+  const visibleTotals = useMemo(
+    () => entries.reduce(
+      (acc, entry) => ({ debit: acc.debit + entry.debit, credit: acc.credit + entry.credit }),
+      { debit: 0, credit: 0 },
+    ),
+    [entries],
+  );
+
+  const days = useMemo(() => groupByDay(entries), [entries]);
+  // A payment can exist without a bill, so the filters stay. The block shows only once the
+  // vouchers have loaded (a failed load leaves `dayBook` null) and the period has none. A search
+  // that matches nothing is not an empty page, so it counts the period's rows, not the matches.
+  const showFirstBill = showFirstBillAboveFilters({
+    firstRun: isFirstRun(useCompanyHasInvoice()),
+    loaded: !loading && dayBook !== null,
+    rowCount: allEntries.length,
+  });
+
+  function retry() {
+    setReloadKey((key) => key + 1);
+    // The currency failed along with the vouchers: ask for it again too (#1778).
+    if (company === null) setCompanyKey((key) => key + 1);
+  }
+
+  // The company request has no message of its own while the first load has failed: one message is enough.
+  const toastError = error || (firstLoadFailed ? '' : companyError);
+  const clearToast = () => {
+    setError('');
+    setCompanyError('');
+  };
+
+  async function handleDownload(format: 'pdf' | 'csv') {
+    try {
+      setDownloading(format);
+      setError('');
+
+      const response = await api.get(`/ledgers/day-book/${format}`, {
+        params: {
+          from_date: period.fromDate,
+          to_date: period.toDate,
+          paper: format === 'pdf' ? requestPaper : undefined,
+        },
+        responseType: 'blob',
+      });
+
+      const url = window.URL.createObjectURL(response.data as Blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `day_book_${period.fromDate}_${period.toDate}.${format}`;
+      link.click();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(getApiErrorMessage(err, `Unable to download day book ${format.toUpperCase()}`));
+    } finally {
+      setDownloading(null);
+    }
+  }
+
+  return (
+    <div className="page-grid">
+      <section className="page-hero">
+        <div>
+          <p className="eyebrow">Accounting</p>
+          <h1 className="page-title">Day book</h1>
+          <p className="section-copy">A minimal Tally-style voucher register for the selected period.</p>
+        </div>
+        {showFirstBill || failed ? null : (
+          <div className="status-chip">
+            {filtered ? `${entries.length} of ${plural(allEntries.length, 'voucher')}` : plural(allEntries.length, 'voucher')}
+          </div>
+        )}
+      </section>
+
+      {showFirstBill ? (
+        <section className="panel">
+          <FirstBillEmptyState page="dayBook" onFinish={() => navigate('/invoices')} />
+        </section>
+      ) : null}
+
+      <StatusToasts error={toastError} onClearError={clearToast} onClearSuccess={() => {}} />
+
+      {/* The first load failed: the title and the message, nothing to filter, count or export (#1778). */}
+      {firstLoadFailed ? <LoadFailedPanel page="dayBook" reason={reason} onRetry={retry} /> : null}
+
+      {firstLoadFailed ? null : (
+      <>
+      <ScopeBar
+        presets={(
+          <DateRangePresets
+            value={period}
+            onChange={setPeriod}
+            fy={activeFY}
+          />
+        )}
+        metrics={failed ? null : (
+          <>
+            <Metric label="Period debit" value={<SidedAmount amount={dayBook?.total_debit ?? 0} side="Dr" currencyCode={activeCurrencyCode} />} />
+            <Metric label="Period credit" value={<SidedAmount amount={dayBook?.total_credit ?? 0} side="Cr" currencyCode={activeCurrencyCode} />} />
+          </>
+        )}
+        actions={(
+          <>
+            <PaperSizePicker value={paper} onChange={setPaper} reportOnly inline />
+            <button
+              type="button"
+              className="button button--primary button--small"
+              onClick={() => { void handleDownload('pdf'); }}
+              disabled={downloading !== null}
+            >
+              {downloading === 'pdf' ? 'Downloading…' : 'Export PDF'}
+            </button>
+            <button
+              type="button"
+              className="button button--secondary button--small"
+              onClick={() => { void handleDownload('csv'); }}
+              disabled={downloading !== null}
+            >
+              {downloading === 'csv' ? 'Downloading…' : 'Export CSV'}
+            </button>
+          </>
+        )}
+      >
+        <div className="field">
+          <label htmlFor="day-book-from">From</label>
+          <input
+            id="day-book-from"
+            className="input"
+            type="date"
+            value={period.fromDate}
+            onChange={(event) => setPeriod((current) => ({ ...current, fromDate: event.target.value }))}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="day-book-to">To</label>
+          <input
+            id="day-book-to"
+            className="input"
+            type="date"
+            value={period.toDate}
+            onChange={(event) => setPeriod((current) => ({ ...current, toDate: event.target.value }))}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="day-book-voucher-type">Voucher type</label>
+          <select
+            id="day-book-voucher-type"
+            className="select"
+            value={voucherType}
+            onChange={(event) => updateDayBookFilters({ voucherType: event.target.value })}
+          >
+            <option value="all">All types</option>
+            {/* A failed load leaves no kinds to list; the chosen one stays so the filter reads as set. */}
+            {(failed && voucherType !== 'all' && !voucherTypes.includes(voucherType) ? [...voucherTypes, voucherType] : voucherTypes).map((type) => (
+              <option key={type} value={type}>{type}</option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="day-book-search">Find</label>
+          <input
+            id="day-book-search"
+            className="input"
+            type="search"
+            placeholder={isNarrow ? 'Name or number' : 'Reference, ledger or particulars'}
+            value={search}
+            onChange={(event) => updateDayBookFilters({ search: event.target.value })}
+          />
+        </div>
+      </ScopeBar>
+
+      {showFirstBill ? null : (
+      <section className="content-grid content-grid--single">
+        <article className="panel stack">
+          <div className="panel__header">
+            <div>
+              <p className="eyebrow">Entries</p>
+              <h2 className="nav-panel__title">Voucher register</h2>
+            </div>
+            {filtered ? (
+              <button type="button" className="button button--ghost button--small" onClick={() => updateDayBookFilters({ search: '', voucherType: 'all' })}>
+                Clear filters
+              </button>
+            ) : null}
+          </div>
+
+          {loading ? <LoadingState message="Loading vouchers..." /> : null}
+
+          {failed ? <LoadFailed page="dayBook" reason={reason} onRetry={retry} /> : null}
+
+          {!loading && !failed && entries.length === 0 ? (
+            <div className="empty-state">
+              {allEntries.length === 0
+                ? 'No vouchers found for this period.'
+                : 'No vouchers match these filters.'}
+            </div>
+          ) : null}
+
+          {!loading && !failed && entries.length > 0 ? (
+            <DayBookRegister
+              days={days}
+              activeCurrencyCode={activeCurrencyCode}
+              filtered={filtered}
+              visibleTotals={visibleTotals}
+              onOpenEntry={(href) => navigate(href)}
+            />
+          ) : null}
+        </article>
+      </section>
+      )}
+      </>
+      )}
+    </div>
+  );
+}

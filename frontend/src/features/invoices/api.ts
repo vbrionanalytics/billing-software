@@ -1,0 +1,316 @@
+import api from '../../api/client';
+import type { InvoiceDueSort } from '../../utils/invoiceDuesSorting';
+import type { CompanyProfile, DueToRepeat, DuesAgeing, Invoice, InvoiceRepeat, Ledger, LedgerAddress, LedgerAddressCreate, LedgerAddressUpdate, OutstandingInvoice, PaginatedInvoices, Product, TaxWithholdingSection } from '../../types/api';
+import { toIsoDate } from '../../utils/dateRanges';
+import { parseContentDispositionFilename } from '../../utils/contentDisposition';
+
+export type VoucherTypeFilter = 'all' | 'sales' | 'purchase';
+
+type InvoiceFilters = {
+  page: number;
+  pageSize: number;
+  search: string;
+  showCancelled: boolean;
+  financialYearId?: number;
+  productId?: number;
+  includeDescription?: boolean;
+  voucherType?: VoucherTypeFilter;
+  dateFrom?: string;
+  dateTo?: string;
+};
+
+export type InvoiceExportFilters = Omit<InvoiceFilters, 'page' | 'pageSize'>;
+
+export type DueInvoiceFilters = {
+  page: number;
+  pageSize: number;
+  search: string;
+  ledgerId?: number;
+  dueDateFrom?: string;
+  dueDateTo?: string;
+  sort?: InvoiceDueSort;
+};
+
+function buildInvoiceParams(filters: InvoiceFilters) {
+  const params: Record<string, string | number | boolean> = {
+    page: filters.page,
+    page_size: filters.pageSize,
+    search: filters.search,
+    show_cancelled: filters.showCancelled,
+  };
+
+  if (typeof filters.financialYearId === 'number') {
+    params.financial_year_id = filters.financialYearId;
+  }
+
+  if (typeof filters.productId === 'number') {
+    params.product_id = filters.productId;
+  }
+
+  if (filters.includeDescription) {
+    params.include_description = true;
+  }
+
+  if (filters.voucherType && filters.voucherType !== 'all') {
+    params.voucher_type = filters.voucherType;
+  }
+
+  if (filters.dateFrom) {
+    params.date_from = filters.dateFrom;
+  }
+
+  if (filters.dateTo) {
+    params.date_to = filters.dateTo;
+  }
+
+  return params;
+}
+
+function saveBlob(blob: Blob, fileName: string): void {
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  link.click();
+  window.URL.revokeObjectURL(url);
+}
+
+function exportParams(filters: InvoiceExportFilters) {
+  const params = buildInvoiceParams({ ...filters, page: 1, pageSize: 1 });
+  delete params.page;
+  delete params.page_size;
+  return params;
+}
+
+export async function exportInvoicesCsv(filters: InvoiceExportFilters): Promise<void> {
+  const res = await api.get('/invoices/export', { params: exportParams(filters), responseType: 'blob' });
+  saveBlob(res.data as Blob, `invoices_${toIsoDate(new Date())}.csv`);
+}
+
+export const INVOICE_ITEMS_FALLBACK_NAME = 'invoice-items.xlsx';
+
+/** Full invoice details (#1579): one row per bill item, in an Excel file named by the server. */
+export async function exportInvoiceItemsXlsx(filters: InvoiceExportFilters): Promise<void> {
+  const res = await api.get('/invoices/export-items', { params: exportParams(filters), responseType: 'blob' });
+  const header = (res.headers as Record<string, unknown> | undefined)?.['content-disposition'];
+  const fileName = parseContentDispositionFilename(typeof header === 'string' ? header : null) ?? INVOICE_ITEMS_FALLBACK_NAME;
+  saveBlob(res.data as Blob, fileName);
+}
+
+/** How many bills the filters match, from the list endpoint with a page of one: no file is made. */
+export async function fetchInvoiceCount(filters: InvoiceExportFilters): Promise<number> {
+  const page = await fetchInvoicePage({ ...filters, page: 1, pageSize: 1 });
+  return page.total;
+}
+
+export async function fetchInvoiceById(invoiceId: number): Promise<Invoice> {
+  const res = await api.get<Invoice>(`/invoices/${invoiceId}`);
+  return res.data;
+}
+
+/** Every bill due to repeat in the active company, oldest due first (#1225). */
+export async function fetchBillsDueToRepeat(): Promise<DueToRepeat> {
+  const res = await api.get<DueToRepeat>('/invoices/due-to-repeat');
+  return res.data;
+}
+
+/** Skip the due month: the next date moves one month on. */
+export async function skipRepeat(invoiceId: number): Promise<InvoiceRepeat> {
+  const res = await api.post<InvoiceRepeat>(`/invoices/${invoiceId}/repeat/skip`);
+  return res.data;
+}
+
+/** End the series. Bills already made stay as they are. */
+export async function stopRepeat(invoiceId: number): Promise<InvoiceRepeat> {
+  const res = await api.post<InvoiceRepeat>(`/invoices/${invoiceId}/repeat/stop`);
+  return res.data;
+}
+
+export async function fetchInvoicePage(filters: InvoiceFilters): Promise<PaginatedInvoices> {
+  const res = await api.get<PaginatedInvoices>('/invoices/', {
+    params: buildInvoiceParams(filters),
+  });
+  return res.data;
+}
+
+/** A customer's newest sales bill that is not cancelled (#1463): the list endpoint leaves cancelled ones out and sorts newest first. */
+export async function fetchLastSalesBill(ledgerId: string): Promise<Invoice[]> {
+  const res = await api.get<PaginatedInvoices>('/invoices/', {
+    params: { voucher_type: 'sales', ledger_id: ledgerId, page: 1, page_size: 1 },
+  });
+  return res.data.items;
+}
+
+export async function fetchDueInvoicePage(filters: DueInvoiceFilters): Promise<PaginatedInvoices> {
+  const params: Record<string, string | number> = {
+    page: filters.page,
+    page_size: filters.pageSize,
+    search: filters.search,
+  };
+
+  if (typeof filters.ledgerId === 'number') {
+    params.ledger_id = filters.ledgerId;
+  }
+  if (filters.dueDateFrom) {
+    params.due_date_from = filters.dueDateFrom;
+  }
+  if (filters.dueDateTo) {
+    params.due_date_to = filters.dueDateTo;
+  }
+  if (filters.sort) {
+    params.sort = filters.sort;
+  }
+
+  const res = await api.get<PaginatedInvoices>('/invoices/dues', { params });
+  return res.data;
+}
+
+export type DuesAgeingFilters = {
+  search: string;
+  ledgerId?: number;
+  dueDateFrom?: string;
+  dueDateTo?: string;
+};
+
+export async function fetchDuesAgeing(filters: DuesAgeingFilters): Promise<DuesAgeing> {
+  const params: Record<string, string | number> = {
+    search: filters.search,
+  };
+
+  if (typeof filters.ledgerId === 'number') {
+    params.ledger_id = filters.ledgerId;
+  }
+  if (filters.dueDateFrom) {
+    params.due_date_from = filters.dueDateFrom;
+  }
+  if (filters.dueDateTo) {
+    params.due_date_to = filters.dueDateTo;
+  }
+
+  const res = await api.get<DuesAgeing>('/invoices/dues/ageing', { params });
+  return res.data;
+}
+
+export async function fetchOutstandingInvoices(input: {
+  ledgerId: number;
+  voucherType: 'receipt' | 'payment';
+  amount?: number;
+  paymentId?: number;
+}): Promise<OutstandingInvoice[]> {
+  const params: Record<string, string | number> = {
+    voucher_type: input.voucherType,
+  };
+
+  if (typeof input.amount === 'number' && input.amount > 0) {
+    params.amount = input.amount;
+  }
+  if (typeof input.paymentId === 'number') {
+    params.payment_id = input.paymentId;
+  }
+
+  const res = await api.get<OutstandingInvoice[]>(`/ledgers/${input.ledgerId}/unpaid-invoices`, { params });
+  return res.data;
+}
+
+export async function fetchInvoiceSummaryPages(
+  baseFilters: Omit<InvoiceFilters, 'page'>,
+  totalItems: number,
+  currentItems: Invoice[]
+): Promise<Invoice[]> {
+  if (totalItems <= currentItems.length) {
+    return currentItems;
+  }
+
+  const response = await fetchInvoicePage({
+    ...baseFilters,
+    page: 1,
+    pageSize: totalItems,
+  });
+
+  return response.items;
+}
+
+export async function fetchCompanyProfile(): Promise<CompanyProfile> {
+  const res = await api.get<CompanyProfile>('/company/');
+  return res.data;
+}
+
+export async function fetchProducts(): Promise<Product[]> {
+  const res = await api.get<{ items: Product[] }>('/products/', { params: { page_size: 500 } });
+  return res.data.items;
+}
+
+export async function fetchLedgers(): Promise<Ledger[]> {
+  const res = await api.get<{ items: Ledger[] }>('/ledgers/', { params: { page_size: 500 } });
+  return res.data.items;
+}
+
+export async function fetchInvoiceComposerData(input: {
+  page: number;
+  pageSize: number;
+  search: string;
+  showCancelled: boolean;
+  financialYearId?: number;
+}) {
+  const [productsRes, ledgersRes, invoicesRes, companyRes] = await Promise.all([
+    api.get<{ items: Product[] }>('/products/', { params: { page_size: 500 } }),
+    api.get<{ items: Ledger[] }>('/ledgers/', { params: { page_size: 500 } }),
+    fetchInvoicePage({
+      page: input.page,
+      pageSize: input.pageSize,
+      search: input.search,
+      showCancelled: input.showCancelled,
+      financialYearId: input.financialYearId,
+    }),
+    fetchCompanyProfile(),
+  ]);
+
+  return {
+    products: productsRes.data.items,
+    ledgers: ledgersRes.data.items,
+    invoices: invoicesRes.items,
+    invoiceTotal: invoicesRes.total,
+    invoiceTotalPages: invoicesRes.total_pages,
+    company: companyRes,
+  };
+}
+
+export async function fetchLedgerById(ledgerId: number): Promise<Ledger> {
+  const res = await api.get<Ledger>(`/ledgers/${ledgerId}`);
+  return res.data;
+}
+
+/** One product by id: a bill line's item past the composer's first 500 products (#1585). */
+export async function fetchProductById(productId: number): Promise<Product> {
+  const res = await api.get<Product>(`/products/${productId}`);
+  return res.data;
+}
+
+// ---------------------------------------------------------------------------
+// Ledger address helpers
+// ---------------------------------------------------------------------------
+
+export async function fetchLedgerAddresses(ledgerId: number): Promise<LedgerAddress[]> {
+  const res = await api.get<LedgerAddress[]>(`/ledgers/${ledgerId}/addresses/`);
+  return res.data;
+}
+
+export async function createLedgerAddress(ledgerId: number, data: LedgerAddressCreate): Promise<LedgerAddress> {
+  const res = await api.post<LedgerAddress>(`/ledgers/${ledgerId}/addresses/`, data);
+  return res.data;
+}
+
+export async function updateLedgerAddress(ledgerId: number, addressId: number, data: LedgerAddressUpdate): Promise<LedgerAddress> {
+  const res = await api.put<LedgerAddress>(`/ledgers/${ledgerId}/addresses/${addressId}`, data);
+  return res.data;
+}
+
+export async function deleteLedgerAddress(ledgerId: number, addressId: number): Promise<void> {
+  await api.delete(`/ledgers/${ledgerId}/addresses/${addressId}`);
+}
+
+/** TCS sections in force on a date (#769). */
+export async function fetchTcsSections(date: string): Promise<TaxWithholdingSection[]> {
+  const res = await api.get<TaxWithholdingSection[]>('/tax-withholding-sections', { params: { kind: 'tcs', date } });
+  return res.data;
+}

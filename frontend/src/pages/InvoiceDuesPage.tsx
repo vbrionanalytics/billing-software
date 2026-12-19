@@ -1,0 +1,549 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { fetchCompanyProfile, fetchDueInvoicePage, fetchInvoiceById, fetchLedgers, type DueInvoiceFilters } from '../features/invoices/api';
+import type { CompanyProfile, Invoice, Ledger } from '../types/api';
+import { sendDueReminders, type DueRemindersResponse } from '../api/emailLogs';
+import { getApiErrorMessage } from '../api/client';
+import StatusToasts from '../components/StatusToasts';
+import ScopeBar, { Metric } from '../components/ScopeBar';
+import InvoicePreview from '../components/InvoicePreview';
+import ReceiptModal from '../components/ReceiptModal';
+import ConfirmDialog from '../components/ConfirmDialog';
+import formatCurrency, { plural } from '../utils/formatting';
+import { downloadCsv } from '../utils/csv';
+import {
+  buildDueWindow,
+  DEFAULT_DUE_MODE,
+  type DueFilterMode,
+} from '../utils/invoiceDueDate.ts';
+import { toIsoDate } from '../utils/dateRanges';
+import DueInvoiceRow from '../components/DueInvoiceRow';
+import DuesAgeingStrip from '../components/DuesAgeingStrip';
+import LoadingState from '../components/LoadingState';
+import { LoadFailed, LoadFailedPanel } from '../components/LoadFailed';
+import { useLoadStatus } from '../hooks/useLoadStatus';
+import { loadView } from '../utils/loadStatus';
+import {
+  parseInvoiceDueSort,
+  type InvoiceDueSort,
+} from '../utils/invoiceDuesSorting';
+import { EmptyOrFirstBill } from '../components/FirstBillEmptyState';
+import { useCompanyHasInvoice } from '../features/firstInvoiceTour/useCompanyHasInvoice';
+import { DUES_EMPTY_FILTERED } from '../utils/salesEmptyMessages';
+import { isFirstRun } from '../utils/getStarted';
+
+const DUE_WINDOW_OPTIONS: { value: DueFilterMode; label: string }[] = [
+  { value: 'overdue', label: 'Overdue' },
+  { value: 'next7', label: 'Next 7 days' },
+  { value: 'next15', label: 'Next 15 days' },
+  { value: 'custom-days', label: 'Custom days' },
+  { value: 'exact-date', label: 'Exact date' },
+  { value: 'all', label: 'All dues' },
+];
+
+export default function InvoiceDuesPage() {
+  const companyHasInvoice = useCompanyHasInvoice();
+  const firstRun = isFirstRun(companyHasInvoice);
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const sortOrder: InvoiceDueSort = parseInvoiceDueSort(
+    searchParams.get('sort'),
+  );
+
+  function handleSortChange(value: InvoiceDueSort) {
+    const nextParams = new URLSearchParams(searchParams);
+
+    if (value === 'default') {
+      nextParams.delete('sort');
+    } else {
+      nextParams.set('sort', value);
+    }
+
+    setPage(1);
+    setSearchParams(nextParams, { replace: true });
+  }
+  const [company, setCompany] = useState<CompanyProfile | null>(null);
+  const [ledgers, setLedgers] = useState<Ledger[]>([]);
+  const [items, setItems] = useState<Invoice[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize] = useState(20);
+  const [totalPages, setTotalPages] = useState(1);
+  const [search, setSearch] = useState('');
+  const [searchDraft, setSearchDraft] = useState('');
+  const [ledgerId, setLedgerId] = useState<number | undefined>(undefined);
+  const [mode, setMode] = useState<DueFilterMode>(DEFAULT_DUE_MODE);
+  const [customDays, setCustomDays] = useState(30);
+  const [exactDate, setExactDate] = useState('');
+  const load = useLoadStatus();
+  const { loading, failed, firstLoadFailed, reason } = loadView(load.state);
+  const { start, succeed, fail } = load;
+  // Set by a reload after a payment: the rows stay while it runs, and if it fails (#1778).
+  const keepRowsOnReload = useRef(false);
+  const [error, setError] = useState('');
+  // The ledger and company requests for the filters: no toast while the first load has failed (#1778).
+  const [filtersError, setFiltersError] = useState('');
+  const [filtersKey, setFiltersKey] = useState(0);
+  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [sendingReminders, setSendingReminders] = useState(false);
+  const [showRemindersConfirm, setShowRemindersConfirm] = useState(false);
+  const [remindersResult, setRemindersResult] = useState<string>('');
+  const [remindersSuccess, setRemindersSuccess] = useState('');
+  const [paymentInvoice, setPaymentInvoice] = useState<Invoice | null>(null);
+  const [paymentSuccess, setPaymentSuccess] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const currencyCode = company?.currency_code || 'INR';
+  const dueWindow = useMemo(() => buildDueWindow(mode, customDays, exactDate), [mode, customDays, exactDate]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const [companyProfile, ledgerList] = await Promise.all([fetchCompanyProfile(), fetchLedgers()]);
+        if (cancelled) return;
+        setCompany(companyProfile);
+        setLedgers(ledgerList);
+      } catch {
+        if (!cancelled) {
+          setFiltersError('Unable to load dues page filters');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [filtersKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const keepRows = keepRowsOnReload.current;
+    keepRowsOnReload.current = false;
+
+    (async () => {
+      try {
+        start(keepRows);
+        setError('');
+        const filters: DueInvoiceFilters = {
+          page,
+          pageSize,
+          search,
+          ledgerId,
+          dueDateFrom: dueWindow.dueDateFrom,
+          dueDateTo: dueWindow.dueDateTo,
+          sort: sortOrder,
+        };
+        const response = await fetchDueInvoicePage(filters);
+        if (cancelled) return;
+        setItems(response.items);
+        setTotal(response.total);
+        setTotalPages(response.total_pages);
+        succeed();
+      } catch (err) {
+        if (!cancelled) {
+          // The first load shows only the message, so no toast (#1778).
+          setError(fail(err, 'Unable to load due invoices', keepRows) ?? '');
+          if (!keepRows) {
+            setItems([]);
+            setTotal(0);
+            setTotalPages(1);
+          }
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [dueWindow.dueDateFrom, dueWindow.dueDateTo, ledgerId, page, pageSize, search, sortOrder, refreshKey, start, succeed, fail]);
+
+  async function handlePreviewInvoice(invoiceId: number) {
+    try {
+      setError('');
+      const invoice = await fetchInvoiceById(invoiceId);
+      setPreviewInvoice(invoice);
+    } catch {
+      setError('Unable to load invoice preview');
+    }
+  }
+
+  function handlePaymentRecorded(message: string) {
+    setPaymentInvoice(null);
+    setPreviewInvoice(null);
+    setRemindersSuccess('');
+    setPaymentSuccess(message);
+    keepRowsOnReload.current = true;
+    setRefreshKey((key) => key + 1);
+  }
+
+  const outstandingTotal = items.reduce((sum, invoice) => sum + invoice.outstanding_amount, 0);
+
+  function handleExportCsv() {
+    downloadCsv(
+      `invoice_dues_${toIsoDate(new Date())}.csv`,
+      ['Customer', 'Invoice number', 'Invoice date', 'Due date', 'Total', 'Amount due'],
+      items.map((invoice) => [
+        invoice.ledger_name ?? '',
+        invoice.invoice_number ?? `#${invoice.id}`,
+        invoice.invoice_date,
+        invoice.due_date ?? '',
+        invoice.total_amount,
+        invoice.outstanding_amount,
+      ]),
+    );
+  }
+
+  const handleSendReminders = useCallback(async () => {
+    setShowRemindersConfirm(false);
+    setSendingReminders(true);
+    setRemindersResult('');
+    setRemindersSuccess('');
+    setError('');
+    try {
+      const result: DueRemindersResponse = await sendDueReminders();
+      const parts: string[] = [];
+      if (result.sent.length > 0) {
+        parts.push(`Sent to ${plural(result.sent.length, 'ledger')}`);
+      }
+      const noEmail = result.skipped.filter((s) => s.reason_code !== 'net_payable_offset');
+      if (noEmail.length > 0) {
+        const names = noEmail.map((s) => s.ledger_name).join(', ');
+        parts.push(`Skipped ${noEmail.length} (no email): ${names}`);
+      }
+      const offset = result.skipped.filter((s) => s.reason_code === 'net_payable_offset');
+      if (offset.length > 0) {
+        const names = offset.map((s) => s.ledger_name).join(', ');
+        parts.push(`Skipped ${offset.length} (you owe them as much as they owe you): ${names}`);
+      }
+      if (result.failed.length > 0) {
+        const names = result.failed.map((f) => f.ledger_name).join(', ');
+        parts.push(`Failed ${result.failed.length}: ${names}`);
+      }
+      setRemindersSuccess(parts.join('. ') || 'No reminders needed.');
+      setRemindersResult(result.message);
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Failed to send reminders'));
+    } finally {
+      setSendingReminders(false);
+    }
+  }, []);
+
+  const retry = () => {
+    setRefreshKey((key) => key + 1);
+    // The customer filter and the currency failed along with the list: ask for them again too (#1778).
+    if (company === null) {
+      setFiltersError('');
+      setFiltersKey((key) => key + 1);
+    }
+  };
+  // A failed load is never the first-run block: the message wins (#1778).
+  const showFirstRun = firstRun && !failed;
+  const toastError = error || (firstLoadFailed ? '' : filtersError);
+  const clearToast = () => {
+    setError('');
+    setFiltersError('');
+  };
+  const hero = (
+    <section className="page-hero">
+      <div>
+        <p className="eyebrow">Invoices</p>
+        <h1 className="page-title">Dues</h1>
+        <p className="section-copy">Track overdue and upcoming invoice dues, narrow by ledger, and preview invoices before following up.</p>
+      </div>
+      {!showFirstRun && !failed ? <div className="status-chip">{plural(total, 'invoice')}</div> : null}
+    </section>
+  );
+
+  // The first load failed: the title and the message, nothing to filter, count or export (#1778).
+  if (firstLoadFailed) {
+    return (
+      <div className="page-grid">
+        {hero}
+        <StatusToasts success={paymentSuccess} error={toastError} onClearError={clearToast} onClearSuccess={() => setPaymentSuccess('')} />
+        <LoadFailedPanel page="dues" reason={reason} onRetry={retry} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="page-grid">
+      {hero}
+
+      <StatusToasts success={paymentSuccess} error={toastError} onClearError={clearToast} onClearSuccess={() => setPaymentSuccess('')} />
+
+      {!showFirstRun ? <ScopeBar
+        presets={(
+          <div className="scope-presets" role="group" aria-label="Due window">
+            {DUE_WINDOW_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`scope-preset${mode === option.value ? ' scope-preset--on' : ''}`}
+                aria-pressed={mode === option.value}
+                onClick={() => {
+                  setMode(option.value);
+                  setPage(1);
+                }}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        )}
+        metrics={failed ? null : (
+          <>
+            <Metric label="Visible outstanding" value={formatCurrency(outstandingTotal, currencyCode)} />
+            <Metric label="Invoices on page" value={items.length} />
+          </>
+        )}
+        actions={(
+          <>
+            <button
+              type="button"
+              className="button button--secondary button--small"
+              onClick={() => {
+                setSearch(searchDraft.trim());
+                setPage(1);
+              }}
+            >
+              Apply search
+            </button>
+            <button
+              type="button"
+              className="button button--ghost button--small"
+              onClick={() => {
+                setMode(DEFAULT_DUE_MODE);
+                setLedgerId(undefined);
+                setSearch('');
+                setSearchDraft('');
+                setCustomDays(30);
+                setExactDate('');
+                setPage(1);
+                handleSortChange('default');
+              }}
+            >
+              Reset filters
+            </button>
+          </>
+        )}
+      >
+        <div className="field">
+          <label htmlFor="dues-sort">Sort invoices</label>
+          <select
+            id="dues-sort"
+            className="input"
+            value={sortOrder}
+            onChange={(event) =>
+              handleSortChange(event.target.value as InvoiceDueSort)
+            }
+          >
+            <option value="default">Default order</option>
+            <option value="amount-desc">Amount due: high to low</option>
+            <option value="due-date-asc">Oldest due date first</option>
+            <option value="customer-asc">Customer name: A–Z</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="dues-search">Search</label>
+          <input
+            id="dues-search"
+            className="input"
+            type="text"
+            value={searchDraft}
+            placeholder="Invoice number or ledger"
+            onChange={(event) => setSearchDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                setSearch(searchDraft.trim());
+                setPage(1);
+              }
+            }}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="dues-ledger">Ledger</label>
+          <select
+            id="dues-ledger"
+            className="input"
+            value={ledgerId ?? ''}
+            onChange={(event) => {
+              setLedgerId(event.target.value ? Number(event.target.value) : undefined);
+              setPage(1);
+            }}
+          >
+            <option value="">All ledgers</option>
+            {ledgers.map((ledger) => (
+              <option key={ledger.id} value={ledger.id}>{ledger.name}</option>
+            ))}
+          </select>
+        </div>
+
+        {/* Only meaningful under their own window, and the fields grid is
+            auto-fit, so they slot in beside the others without a gap when the
+            window is one of the four that needs no extra input. */}
+        {mode === 'custom-days' ? (
+          <div className="field">
+            <label htmlFor="dues-custom-days">Days ahead</label>
+            <input
+              id="dues-custom-days"
+              className="input"
+              type="number"
+              min="0"
+              step="1"
+              value={customDays}
+              onChange={(event) => {
+                setCustomDays(parseInt(event.target.value || '0', 10));
+                setPage(1);
+              }}
+            />
+          </div>
+        ) : null}
+
+        {mode === 'exact-date' ? (
+          <div className="field">
+            <label htmlFor="dues-exact-date">Exact due date</label>
+            <input
+              id="dues-exact-date"
+              className="input"
+              type="date"
+              value={exactDate}
+              onChange={(event) => {
+                setExactDate(event.target.value);
+                setPage(1);
+              }}
+            />
+          </div>
+        ) : null}
+      </ScopeBar> : null}
+
+      {!showFirstRun && !failed ? (
+        <DuesAgeingStrip
+          search={search}
+          ledgerId={ledgerId}
+          currencyCode={currencyCode}
+          refreshKey={refreshKey}
+        />
+      ) : null}
+
+      <section className="content-grid content-grid--single">
+        <article className="panel stack">
+          {!showFirstRun ? <div className="panel__header">
+            <div>
+              <p className="eyebrow">Invoices</p>
+              <h2 className="nav-panel__title">Due list</h2>
+            </div>
+            <div className="button-row">
+              {failed ? null : <div className="status-chip">Page {page} of {Math.max(totalPages, 1)}</div>}
+              <button
+                type="button"
+                className="button button--secondary button--small"
+                disabled={loading || items.length === 0}
+                onClick={handleExportCsv}
+              >
+                Export CSV
+              </button>
+              <button
+                type="button"
+                className="button button--primary button--small"
+                disabled={sendingReminders}
+                onClick={() => setShowRemindersConfirm(true)}
+              >
+                {sendingReminders ? 'Sending…' : 'Send reminders to all'}
+              </button>
+            </div>
+          </div> : null}
+
+          {remindersSuccess ? (
+            <div className="summary-box">
+              <p className="eyebrow" style={{ color: 'var(--success-color)' }}>{remindersResult}</p>
+              <p className="muted-text">{remindersSuccess}</p>
+            </div>
+          ) : null}
+
+          <div className="invoice-list">
+            {loading ? (
+              <LoadingState message="Loading due invoices..." />
+            ) : failed ? (
+              <LoadFailed page="dues" reason={reason} onRetry={retry} />
+            ) : items.length === 0 ? (
+              <EmptyOrFirstBill
+                firstRun={showFirstRun}
+                page="dues"
+                onFinish={() => navigate('/invoices')}
+                message={DUES_EMPTY_FILTERED}
+              />
+            ) : null}
+            {!loading && !failed
+              ? items.map((invoice) => (
+                  <DueInvoiceRow
+                    key={invoice.id}
+                    invoice={invoice}
+                    currencyCode={currencyCode}
+                    onPreview={(invoiceId) => void handlePreviewInvoice(invoiceId)}
+                    onRecordPayment={setPaymentInvoice}
+                  />
+                ))
+              : null}
+          </div>
+
+          {!showFirstRun && !failed ? <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px' }}>
+            <button
+              type="button"
+              className="button button--ghost"
+              disabled={page <= 1}
+              onClick={() => setPage((current) => Math.max(current - 1, 1))}
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              className="button button--ghost"
+              disabled={page >= totalPages}
+              onClick={() => setPage((current) => current + 1)}
+            >
+              Next
+            </button>
+          </div> : null}
+        </article>
+      </section>
+
+      {previewInvoice ? (
+        <InvoicePreview
+          invoice={previewInvoice}
+          onClose={() => setPreviewInvoice(null)}
+          onError={(message) => setError(message)}
+          onSuccess={setPaymentSuccess}
+          onPaymentRecorded={handlePaymentRecorded}
+        />
+      ) : null}
+
+      {paymentInvoice && paymentInvoice.ledger_id ? (
+        <ReceiptModal
+          ledgerId={paymentInvoice.ledger_id}
+          ledgerName={paymentInvoice.ledger_name || 'customer'}
+          currencyCode={paymentInvoice.company_currency_code || currencyCode}
+          invoiceId={paymentInvoice.id}
+          invoiceNumber={paymentInvoice.invoice_number}
+          amountDue={paymentInvoice.remaining_amount}
+          onClose={() => setPaymentInvoice(null)}
+          onSuccess={handlePaymentRecorded}
+          onError={(message) => setError(message)}
+        />
+      ) : null}
+
+      {showRemindersConfirm ? (
+        <ConfirmDialog
+          title="Send due reminders"
+          message="This will email a payment reminder to every ledger with outstanding dues. Are you sure?"
+          confirmText="Send to all"
+          cancelText="Cancel"
+          onConfirm={handleSendReminders}
+          onCancel={() => setShowRemindersConfirm(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
