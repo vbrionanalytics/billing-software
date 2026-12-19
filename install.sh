@@ -22,7 +22,7 @@
 
 set -eu
 
-SI_DEFAULT_VERSION="v2026.12.07.3"
+SI_DEFAULT_VERSION="v1.0.0"
 SI_VERSION="${SI_VERSION:-$SI_DEFAULT_VERSION}"
 SI_REPO="vbrionanalytics/billing-software"
 SI_DIR="${SI_DIR:-./vbrion-billing}"
@@ -156,12 +156,12 @@ download_release() {
 }
 
 # This script writes same-origin settings (the browser calls /api on the web
-# port). Releases before v2026.12.04 have no nginx /api proxy, so sign-in would
+# port). A release without the nginx /api proxy cannot work with it: sign-in would
 # fail with "405 Not Allowed". Stop before building such a release.
 check_release_files() {
   [ -f "$SI_DIR/frontend/nginx.compose.conf" ] && return 0
   rm -f "$SI_DIR/.si-version"
-  die "Release $SI_VERSION is too old for this installer: it has no frontend/nginx.compose.conf, so sign-in would fail. Use v2026.12.04 or newer, for example: SI_VERSION=$SI_DEFAULT_VERSION sh install.sh"
+  die "Release $SI_VERSION does not work with this installer: it has no frontend/nginx.compose.conf, so sign-in would fail. Use another release, for example: SI_VERSION=$SI_DEFAULT_VERSION sh install.sh"
 }
 
 # ---------------------------------------------------------------- settings
@@ -280,7 +280,7 @@ write_env_files() {
   chmod 600 "$_front_env"
 }
 
-# Releases up to v2026.12.01.2 wrote the API's own address (http://host:8000)
+# Older copies wrote the API's own address (http://host:8000)
 # into the settings. The API port is now loopback-only, so on an update move
 # such a copy to the same-origin /api. Only the exact values the old script
 # wrote are touched; anything edited by hand is left alone.

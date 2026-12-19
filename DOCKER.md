@@ -23,7 +23,7 @@ Set `SI_URL`, `SI_PORT` and `SI_DIR` to skip the questions or change the folder.
 
 **https:** nothing in the stack serves TLS. Put a reverse proxy (Caddy, nginx) in front that sends everything to `127.0.0.1:80` (or your `SI_PORT`), and install with the https address: `SI_URL=https://bill.example.com sh install.sh`. Pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto` on, and allow request bodies up to 200 MB (backup restores).
 
-**Updating from v2026.12.01.2 or older:** those copies had the API on a public port 8000. On an update the script moves `VITE_API_BASE_URL` and `PUBLIC_API_BASE_URL` to the same-origin address and the API port is no longer open; if you changed those settings by hand, set `VITE_API_BASE_URL=/api` and `PUBLIC_API_BASE_URL` to your web address yourself.
+**Updating a copy that has the API on its own address:** older copies had the API on a public port 8000. On an update the script moves `VITE_API_BASE_URL` and `PUBLIC_API_BASE_URL` to the same-origin address and the API port is no longer open; if you changed those settings by hand, set `VITE_API_BASE_URL=/api` and `PUBLIC_API_BASE_URL` to your web address yourself.
 
 **New install:** it starts with one company, named "Default Company", and a limit of one company. To allow more, raise `max_companies` in the database: `docker compose exec db psql -U <POSTGRES_USER> -d <POSTGRES_DB> -c "UPDATE global_settings SET max_companies = 5"`.
 

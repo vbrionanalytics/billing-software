@@ -148,7 +148,7 @@ make_release new yes
 D6="$TMP/si6"
 : >"$TMP/docker6.log"
 if PATH="$STUB:$PATH" STUB_LOG="$TMP/docker6.log" FAKE_TGZ="$TMP/rel/old.tar.gz" \
-  SI_DIR="$D6" SI_VERSION=v2026.12.01.2 SI_URL=http://203.0.113.7 SI_PORT=8080 \
+  SI_DIR="$D6" SI_VERSION=v0.0.1 SI_URL=http://203.0.113.7 SI_PORT=8080 \
   sh "$ROOT/install.sh" </dev/null >"$TMP/out6" 2>&1; then
   bad "an old release is refused"
 else
@@ -161,7 +161,7 @@ check "an old release leaves no version marker" test ! -f "$D6/.si-version"
 D7="$TMP/si7"
 : >"$TMP/docker7.log"
 PATH="$STUB:$PATH" STUB_LOG="$TMP/docker7.log" FAKE_TGZ="$TMP/rel/new.tar.gz" \
-  SI_DIR="$D7" SI_VERSION=v2026.12.07.3 SI_URL=http://203.0.113.7 SI_PORT=8080 SI_HEALTH_TIMEOUT=1 \
+  SI_DIR="$D7" SI_VERSION=v1.0.0 SI_URL=http://203.0.113.7 SI_PORT=8080 SI_HEALTH_TIMEOUT=1 \
   sh "$ROOT/install.sh" </dev/null >"$TMP/out7" 2>&1 || true
 check "a new release passes the check and starts the stack" grep -q 'compose.*up' "$TMP/docker7.log"
 
